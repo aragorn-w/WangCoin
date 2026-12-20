@@ -1,0 +1,40 @@
+# This repository is public. Default-deny: every top-level path is ignored
+# unless allowed below, so nothing new is published without a deliberate
+# decision. Populated configuration (wallet address, worker names, GPU UUIDs,
+# paths, credentials) lives in local/ or secrets/ and is never allowed.
+# Placeholder templates (*.example) get an explicit allow rule per directory
+# when the first one is added.
+/*
+!/.gitignore
+!/README.md
+/.gitignore/
+/README.md/
+!/research/
+/research/*
+!/research/*.md
+/research/*/
+
+# Secret and host-specific file types stay out everywhere, including inside
+# the allowed paths above (later rules win).
+local/
+secrets/
+state/
+.env
+.env.*
+*.env
+*.env.*
+.envrc
+*.key
+*.pem
+*.seed
+*.wallet
+wallet*.dat
+wallet*.json
+credentials*
+*.local
+*.local.*
+*.override.yml
+*.override.yaml
+*.nft
+nftables.conf
+*.log

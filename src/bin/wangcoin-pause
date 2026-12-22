@@ -1,0 +1,54 @@
+#!/bin/sh
+# usage: wangcoin-pause NAME TIME [GPU-UUID...]
+#
+# Stops the miners and keeps them off the GPUs (or off the ones named) for TIME: 90m, 8h,
+# 2d, or "infinity". Returns when they are gone, so that nvidia-smi shows what is left.
+# For programs that look for an empty GPU before they start: gpu-job itself needs no pause.
+# It ends after TIME, with `wangcoin-resume NAME`, or at a reboot. NAME says whose pause
+# this is, for example your project: pauses with other names go on beside it, the same
+# name again starts it anew. Nobody else is kept off the GPUs.
+# Exit status: 0 done, 64 wrong usage, 76 a miner could not be stopped.
+#
+# It is a GPU job like any other: gpu-yield around a sleep, in a service of its own.
+usage() {
+    sed -n '2,/^# Exit/s/^# \{0,1\}//p' "$0" >&2
+    exit 64
+}
+
+[ $# -ge 2 ] || usage
+name=$1 time=$2
+shift 2
+case $name in '' | *[!a-z0-9-]*) usage ;; esac
+[ ${#name} -le 100 ] || usage # systemd's names are limited
+case $time in
+infinity) ;;
+*[smhd]) case ${time%?} in '' | 0* | *[!0-9]*) usage ;; esac ;;
+*) usage ;;
+esac
+cards=
+for card; do
+    case $card in GPU-*[!A-Za-z0-9-]*) usage ;; GPU-?*) cards=${cards:+$cards,}$card ;; *) usage ;; esac
+done
+cards=${cards:-all}
+
+home=${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}
+gpu_yield=$(command -v gpu-yield || echo "$home/.local/bin/gpu-yield")
+unit=wangcoin-pause-$name.service
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+# One at a time. `command` keeps a failed exec from ending the shell with another status.
+command exec 9>"$XDG_RUNTIME_DIR/wangcoin-pause.lock" && flock 9 || exit 76
+systemctl --user stop "$unit" 2>/dev/null # no miner starts within ten minutes of that
+# It counts as started once the command inside runs: then the miners have gone.
+if ! systemd-run --user --quiet --collect --unit="$unit" --service-type=notify \
+    --property=NotifyAccess=all --expand-environment=no "$gpu_yield" --cards "$cards" -- \
+    sh -c 'sleep "$1" & sleep 0.1; kill -0 $! && { systemd-notify --ready; wait; }' \
+    sh "$time"; then
+    echo "wangcoin-pause: failed, see journalctl --user -u $unit and -t gpu-yield" >&2
+    systemctl --user stop "$unit" 2>/dev/null
+    case $(systemctl --user show --property=ActiveState --value "$unit") in
+    inactive | failed) ;;
+    *) echo "it may be on all the same: wangcoin-resume $name" >&2 ;;
+    esac
+    exit 76
+fi
+echo "no miner on $cards for $time, or until: wangcoin-resume $name"

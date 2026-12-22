@@ -51,6 +51,9 @@ SECOND = 0.1  # how far apart the two prices may be
 NEAR = 0.02  # bids this close to the best one count
 SWITCH = 1.15  # how much better another coin must be
 WORK = 0.5  # the least share of the benchmarked work
+LITTLE = (
+    0.85  # less of it over a day of mining is worth a look; chance makes 3% of a day
+)
 WINDOW_S = 6 * HOUR  # of mining
 TRIAL_S = 3000  # of mining: an hour, less the minutes until its first run
 MARK_S = 420  # a run every 5 minutes comes so soon after a whole hour
@@ -251,15 +254,17 @@ def work(profile: dict, hours: list[dict], samples: list[dict]) -> list[Work]:
     return found
 
 
-def judge(rows: list[Work], hs: float, least_s: float) -> bool | None:
+def judge(
+    rows: list[Work], hs: float, least_s: float, window=WINDOW_S, share=WORK
+) -> bool | None:
     """Whether the last six mining hours brought enough; None: they are too few."""
     mined = hashes = 0
     for row in rows:
         mined += row.mined
         hashes += row.hashes
-        if mined >= WINDOW_S:
+        if mined >= window:
             break
-    return hashes >= WORK * hs * mined if mined >= least_s else None
+    return hashes >= share * hs * mined if mined >= least_s else None
 
 
 # --- the decision
@@ -390,10 +395,6 @@ class Market:
         coin = profile and self.profiles[profile]["coin"]
         if coin:
             self.memory["mined"] = coin
-            first = self.fact(coin, "first")[0]
-            if first.state != "normal":
-                cards = [self.one_card(cards or self.cards)]
-                why = "one card, until the first payout has arrived"
             self.watch_shares(coin)
         self.watch_pools()
         self.watch_rankings(coin)
@@ -588,6 +589,7 @@ class Market:
                 "accepted": account.accepted,
                 "rejected": account.rejected,
                 "hashes": (known[-1] if known else {}) | hashes,
+                "account_age": round(age),  # of these figures: for bench.py
             }
         ran = dict(self.memory["running"])
         samples.append({"time": self.now, "ran": ran, "coins": coins})
@@ -659,6 +661,11 @@ class Market:
             elif card in weak:  # until now it was good
                 self.set_trial(key, "trial", -1)
                 self.restart(card)
+        if not weak and judge(rows, rate["hs"], DAY, DAY, LITTLE) is False:
+            self.wrong[f"less {name}"] = (
+                f"the pool credited {name} less than {LITTLE:.0%} of its benchmarked "
+                "work over the last 24 hours of mining, all cards added up; it goes on"
+            )
 
     def balance(self, coin: str) -> float | None:
         account = self.new(coin, "account")

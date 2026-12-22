@@ -714,15 +714,10 @@ def test_a_minimum_never_read_alerts_now_and_after_3_days():
     assert len(w.alerts) == 2
 
 
-def test_first_payout_uses_one_card():
+def test_all_cards_mine_for_the_first_payout():
+    """The pause before it limits what can be lost, however many cards there are."""
     w = World(normal=False)
-    assert w.run()["cards"] == [0]
-    w.used = {0: "used"}
-    assert w.wait(300)["cards"] == [1]
-    w.used = {}
-    assert w.wait(300)["cards"] == [1]  # no reason to change again
-    w.used = dict.fromkeys(w.cards, "used")
-    assert len(w.wait(300)["cards"]) == 1
+    assert w.run()["profile"] and w.decision["cards"] is None
 
 
 def test_paused_first_payout_stops_mining():
@@ -975,12 +970,23 @@ def test_a_pool_this_job_cannot_read():
     assert "pool" in w.decision["why"]
 
 
-def test_the_benchmark_keeps_to_one_card_before_the_first_payout():
+def test_the_benchmark_keeps_its_cards_before_the_first_payout():
     w = World(normal=False)
     w.bench = [
         {"profile": KRIG["name"], "cards": [2, 3], "from": w.now, "to": w.now + 7200}
     ]
-    assert w.run()["cards"] == [2]
+    assert w.run()["cards"] == [2, 3]
+
+
+def test_a_sample_says_how_old_the_pool_s_figures_are():
+    w = World()
+    w.pass_hours(2)
+    w.down = {"pearl/account"}
+    w.pass_hours(1)
+    ages = [
+        sample["coins"]["pearl"].get("account_age") for sample in w.memory["samples"]
+    ]
+    assert ages[0] == 0 and ages[-1] in (None, 300)
 
 
 def test_profile_without_rate_only_in_bench():
@@ -1019,6 +1025,15 @@ def slow(factor, hours, **options) -> World:
     w.run()
     w.pass_hours(hours, **options)
     return w
+
+
+@pytest.mark.parametrize("factor, alerts", [(0.8, 1), (0.9, 0)])
+def test_a_little_less_than_the_benchmark_says_so_and_goes_on(factor, alerts):
+    w = slow(factor, 5)
+    assert not w.alerts  # 20 hours of the four cards
+    w.pass_hours(20)
+    assert w.mining() and len(w.alerts) == alerts
+    assert all("85%" in text for text in w.alerts)
 
 
 def test_half_of_the_benchmarked_work_over_six_mining_hours():
@@ -2139,7 +2154,7 @@ def machine(tmp_path, web):
 
 def test_a_run_from_nothing(machine):
     given = machine.run()
-    assert (given["profile"], given["cards"]) == (KRIG["name"], [0])
+    assert (given["profile"], given["cards"]) == (KRIG["name"], None)
     assert given["alerts"] == []
     assert {file.name for file in machine.money.iterdir()} == {
         "decision.json",
@@ -2399,7 +2414,7 @@ def test_a_new_address_starts_from_the_beginning(machine, web):
     web.answers |= {"account": Missing, "address": Missing}
     assert machine.run(300)["profile"] is None  # the old answers were another's
     web.answers |= {"account": None, "address": True}
-    assert machine.run(300)["cards"] == [0]
+    assert machine.run(300)["profile"]
     assert len(machine.json("first.json")) == 2
 
 
@@ -2569,7 +2584,20 @@ def test_a_site_that_hangs_does_not_hold_up_the_run(machine, web, monkeypatch):
     never.set()
 
 
-def test_the_controllers_files(machine):
+@pytest.fixture
+def doing(monkeypatch):
+    """What each run is told that the cards do, from the controller's status.json."""
+    seen, real = [], market.decide
+
+    def decide(facts, *more):
+        seen.append(facts["doing"][0])
+        return real(facts, *more)
+
+    monkeypatch.setattr(market, "decide", decide)
+    return seen
+
+
+def test_the_controllers_files(machine, doing):
     machine.normal()
     machine.run()
     hours = [
@@ -2581,11 +2609,10 @@ def test_the_controllers_files(machine):
     cards = {str(n): {"doing": "used" if n == 0 else "off"} for n in range(4)}
     status = {"time": machine.now + HOUR, "cards": cards}
     machine.write("var/lib/wangcoin/state/status.json", json.dumps(status))
-    (machine.money / "first.json").unlink()
-    assert machine.run(HOUR)["cards"] == [1]
-    status["cards"]["1"]["doing"] = "used"
-    machine.write("var/lib/wangcoin/state/status.json", json.dumps(status))
-    assert machine.run(300)["cards"] == [1]  # status.json is five minutes old
+    machine.run(HOUR)
+    assert doing[-1] == {0: "used", 1: "off", 2: "off", 3: "off"}
+    machine.run(300)
+    assert doing[-1] == {}  # status.json is five minutes old
 
 
 def test_poor_work_from_the_files(machine, web):
@@ -2643,7 +2670,7 @@ def test_a_worker_named_like_the_address(machine, web):
         assert ADDRESS not in file.read_text()
 
 
-def test_status_read_after_slow_sites(machine, web, monkeypatch):
+def test_status_read_after_slow_sites(machine, web, monkeypatch, doing):
     clock = [1000.0]
     monkeypatch.setattr(market.time, "monotonic", lambda: clock[0])
 
@@ -2655,7 +2682,8 @@ def test_status_read_after_slow_sites(machine, web, monkeypatch):
     cards = {str(n): {"doing": "used" if n == 0 else "off"} for n in range(4)}
     status = {"time": START + 90, "cards": cards}
     machine.write("var/lib/wangcoin/state/status.json", json.dumps(status))
-    assert machine.run()["cards"] == [1]
+    machine.run()
+    assert doing[-1][0] == "used"
 
 
 def test_no_question_begins_after_the_time_is_up(machine, web, monkeypatch):

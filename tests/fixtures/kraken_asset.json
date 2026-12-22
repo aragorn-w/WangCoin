@@ -1,0 +1,13 @@
+{
+ "error": [],
+ "result": {
+  "PEARL": {
+   "aclass": "currency",
+   "altname": "PEARL",
+   "decimals": 6,
+   "display_decimals": 4,
+   "status": "enabled",
+   "margin_rate": "0"
+  }
+ }
+}

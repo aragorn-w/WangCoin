@@ -1,0 +1,264 @@
+{
+ "config": {
+  "coin": "Pearl",
+  "redisKey": "pearl",
+  "fork": "none",
+  "explorer": {
+   "block": "https://explorer.pearlresearch.ai/block/{hash}?network=mainnet",
+   "tx": "https://explorer.pearlresearch.ai/tx/{hash}?network=mainnet",
+   "hashPrefix0x": false
+  },
+  "logo": "/images/pearl.png",
+  "ports": [
+   {
+    "port": 3360,
+    "difficulty": 2000000,
+    "minDifficulty": 2000000,
+    "nicehash": false,
+    "tcp": true,
+    "tls": true,
+    "varDiff": true
+   },
+   {
+    "port": 3361,
+    "difficulty": 4000000,
+    "minDifficulty": 4000000,
+    "nicehash": false,
+    "tcp": true,
+    "tls": true,
+    "varDiff": true
+   },
+   {
+    "port": 3362,
+    "difficulty": 8000000,
+    "minDifficulty": 8000000,
+    "nicehash": false,
+    "tcp": true,
+    "tls": true,
+    "varDiff": true
+   }
+  ],
+  "fee": 1,
+  "coinUnits": 100000000,
+  "coinDifficultyTarget": 120,
+  "unlockDelay": 21600,
+  "symbol": "PRL",
+  "depth": 10,
+  "algo": "pearl-pow",
+  "stratum": [
+   {
+    "region": "EU",
+    "country": "Europe",
+    "server": "pearl-eu2.luckypool.io",
+    "flag": "fr"
+   },
+   {
+    "region": "EU",
+    "country": "Europe",
+    "server": "pearl-eu1.luckypool.io",
+    "flag": "fr"
+   },
+   {
+    "region": "EU",
+    "country": "Poland",
+    "server": "pearl-pl.luckypool.io",
+    "flag": "pl"
+   },
+   {
+    "region": "EU",
+    "country": "Turkey",
+    "server": "pearl-tr.luckypool.io",
+    "flag": "tr"
+   },
+   {
+    "region": "RU",
+    "country": "Russia",
+    "server": "pearl-ru.luckypool.io",
+    "flag": "ru"
+   }
+  ],
+  "minPaymentThreshold": 100000000,
+  "defaultPaymentThreshold": 500000000,
+  "denominationUnit": 0,
+  "transferFee": 0,
+  "minExchangePaymentThreshold": 500000000,
+  "paymentInterval": 7200,
+  "paymentMode": "prop",
+  "turnstileSiteKey": ""
+ },
+ "stats": {
+  "totalPaid": "1700221995607584",
+  "miners": 4085,
+  "workers": 30032,
+  "hashrate": 7701798667972035000,
+  "pool": {
+   "miners": 4070,
+   "workers": 29987,
+   "hashrate": 7686469942707316000,
+   "roundHashes": 129443209157672960,
+   "lastBlockFound": "1797914354321",
+   "blocksFound": "7296"
+  },
+  "solo": {
+   "miners": 15,
+   "workers": 45,
+   "hashrate": 15328725264718656,
+   "roundHashes": 293312245857976300,
+   "lastBlockFound": "1797366881294",
+   "blocksFound": "129"
+  }
+ },
+ "network": {
+  "hash": "0x440b1e82a00156570279ecaebba890eb179b9b4ec3c75b66711de9c5f2d85dd6",
+  "height": 160285,
+  "difficulty": 290780767183791500,
+  "timestamp": 1797915420000,
+  "coinbaseFee": 0,
+  "reward": 207857804218,
+  "blockTime": 216.20689655172416,
+  "hashrate": 95735630828195680000,
+  "rewardPerHashPerDay": 6.114340131152213e-10
+ },
+ "blocks": [
+  {
+   "id": "7412",
+   "height": 160278,
+   "hash": "0xf1280d81c370ba37d8d4ca98c1e8d2a93eb59b4ca89339542095cc00f5084bf9",
+   "reward": 207861394605,
+   "timestamp": 1797914221000,
+   "difficulty": 290965041294341400,
+   "avg_diff": "290965041294341400",
+   "miner": "prl1testaddress",
+   "worker": "w",
+   "shares": 115685062398443520,
+   "region": "sg6",
+   "status": "confirmed",
+   "nonce": "842ef53bd2e43f1b0698f8c850143558f5a6309ace6204e9645ef4b97c747911",
+   "solo": false,
+   "extra": null
+  },
+  {
+   "id": "7411",
+   "height": 160275,
+   "hash": "0xaa6756f1aa236d30447c6dd7246be950d66e29daf0060a4f945d1d7c7d998343",
+   "reward": 207862933371,
+   "timestamp": 1797913159000,
+   "difficulty": 291087085980700500,
+   "avg_diff": "291087085980700500",
+   "miner": "prl1testaddress",
+   "worker": "w",
+   "shares": 148062756679254000,
+   "region": "eu1",
+   "status": "confirmed",
+   "nonce": "6c9c95a1d752f013dcfff69ace77f4c42a4e41ec1e657da694476ed1f51cc9d4",
+   "solo": false,
+   "extra": null
+  },
+  {
+   "id": "7410",
+   "height": 160269,
+   "hash": "0xeee4393bdcedeb33d9ced3308e10849f4a5b0979585258ed613ebda8029e6ef6",
+   "reward": 207866010955,
+   "timestamp": 1797911758000,
+   "difficulty": 291530093894968200,
+   "avg_diff": "291530093894968200",
+   "miner": "prl1testaddress",
+   "worker": "w",
+   "shares": 698838407073562600,
+   "region": "ru1",
+   "status": "unlocked",
+   "nonce": "e7d4d012bde3315617a123f790aeaedec73a506a45470e2ffb3f13ca7169621f",
+   "solo": false,
+   "extra": null
+  },
+  {
+   "id": "7409",
+   "height": 160240,
+   "hash": "0x365d23eb97600af9b810baa8d7377f065166bd140c11e36c4c31d0f71e44baf4",
+   "reward": 207880886905,
+   "timestamp": 1797904639000,
+   "difficulty": 291927001759799230,
+   "avg_diff": "291927001759799230",
+   "miner": "prl1testaddress",
+   "worker": "w",
+   "shares": 109393948763947000,
+   "region": "sg6",
+   "status": "unlocked",
+   "nonce": "d6030cf6016ff907ccec98fb18fa4c0c61726d8e803b2e11cd95e8ccac959438",
+   "solo": false,
+   "extra": null
+  },
+  {
+   "id": "7408",
+   "height": 160234,
+   "hash": "0xfb6fe407b52c4d6bc2474bfe7f8723fe15d87e4cb014785a632c8b0f1f8b85be",
+   "reward": 207883964887,
+   "timestamp": 1797903716000,
+   "difficulty": 291761292707883900,
+   "avg_diff": "291761292707883900",
+   "miner": "prl1testaddress",
+   "worker": "w",
+   "shares": 41404625699209220,
+   "region": "eu1",
+   "status": "unlocked",
+   "nonce": "7868bdef8a41086927c50b205ae7f89158af78e928fc2538f0df87768449714e",
+   "solo": false,
+   "extra": null
+  }
+ ],
+ "payments": [
+  {
+   "timestamp": "1797912004569",
+   "amount": "299218262265",
+   "txHash": "cd1373a7d2098fa617aa70fd756b1dce469bcf4e27901fc6f3d7da895c1d7688",
+   "fee": "0",
+   "payees": 377
+  },
+  {
+   "timestamp": "1797904803373",
+   "amount": "1319227430160",
+   "txHash": "302b2c5a93cc23c6f845802892843fba35dcacbe44243ef1eb4941ab17496f84",
+   "fee": "0",
+   "payees": 1201
+  },
+  {
+   "timestamp": "1797897602086",
+   "amount": "166924877150",
+   "txHash": "597fe4bbfce39bf98c3003f9f3622c40f9413f196eba732ecbe37414ecd01bd0",
+   "fee": "0",
+   "payees": 260
+  },
+  {
+   "timestamp": "1797890403365",
+   "amount": "100560035334",
+   "txHash": "b3fde6692655755807e9e91358c7fe848cf3bf37b749fad347e35236300b8a10",
+   "fee": "0",
+   "payees": 152
+  },
+  {
+   "timestamp": "1797883201471",
+   "amount": "1644316707410",
+   "txHash": "c18258c68346b12a2a60ac88d20def955f2fabfe9845a657d717f65334b63b13",
+   "fee": "0",
+   "payees": 1487
+  }
+ ],
+ "coinDiff": {
+  "curDiff": 290780767183791500,
+  "avgDiff24h": 290806288233778900,
+  "avgDiff7d": 294237812603584060,
+  "avgDiff30b": 289932549802886300
+ },
+ "pool": {
+  "hashrate": 7701798667972035000,
+  "blocks": [
+   "0xf1280d81c370ba37d8d4ca98c1e8d2a93eb59b4ca89339542095cc00f5084bf9:1797914221:290965041294341400:115685062398443520:0:207861394605:0",
+   "160278",
+   "0xaa6756f1aa236d30447c6dd7246be950d66e29daf0060a4f945d1d7c7d998343:1797913159:291087085980700500:148062756679254000:0:207862933371:0",
+   "160275",
+   "0xeee4393bdcedeb33d9ced3308e10849f4a5b0979585258ed613ebda8029e6ef6:1797911758:291530093894968200:698838407073562600:0:207866010955:0"
+  ],
+  "miners": 4085,
+  "workers": 30032
+ }
+}

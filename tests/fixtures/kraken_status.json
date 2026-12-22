@@ -1,0 +1,85 @@
+{
+ "page": {
+  "id": "lfz25gyhcpjf",
+  "name": "Kraken",
+  "url": "https://status.kraken.com",
+  "time_zone": "Etc/UTC",
+  "updated_at": "2026-12-22T03:34:43.390Z"
+ },
+ "components": [
+  {
+   "id": "8nh7rvvs6mjh",
+   "name": "Digital Currency Funding",
+   "status": "degraded_performance",
+   "created_at": "2018-07-10T15:03:54.788Z",
+   "updated_at": "2026-12-15T12:22:09.054Z",
+   "position": 15,
+   "description": null,
+   "showcase": false,
+   "start_date": null,
+   "group_id": null,
+   "page_id": "lfz25gyhcpjf",
+   "group": true,
+   "only_show_if_degraded": false,
+   "components": [
+    "dzpffyzmr270",
+    "6s7d9kdwg1lt",
+    "b1hfjv6jn5pw",
+    "bjc4l9qd7ntl",
+    "g2363j3jh73l"
+   ]
+  },
+  {
+   "id": "p52436prwj8n",
+   "name": "Payment Methods",
+   "status": "under_maintenance",
+   "created_at": "2018-07-10T15:16:16.106Z",
+   "updated_at": "2026-12-15T12:22:09.085Z",
+   "position": 17,
+   "description": null,
+   "showcase": false,
+   "start_date": null,
+   "group_id": null,
+   "page_id": "lfz25gyhcpjf",
+   "group": true,
+   "only_show_if_degraded": false,
+   "components": [
+    "htzr13867m37",
+    "6z41zf9mf196",
+    "0td9f7xs51tl",
+    "9c8v4zy9mh8v",
+    "z446gqkcz3jm"
+   ]
+  },
+  {
+   "id": "437v7vlt6yqj",
+   "name": "Initia (INIT)",
+   "status": "degraded_performance",
+   "created_at": "2025-04-23T07:38:49.890Z",
+   "updated_at": "2026-12-16T03:53:56.541Z",
+   "position": 298,
+   "description": null,
+   "showcase": false,
+   "start_date": "2025-04-23",
+   "group_id": "8nh7rvvs6mjh",
+   "page_id": "lfz25gyhcpjf",
+   "group": false,
+   "only_show_if_degraded": false
+  },
+  {
+   "id": "h5wz8tq545n4",
+   "name": "Pearl (PEARL)",
+   "status": "operational",
+   "created_at": "2026-11-16T14:52:24.691Z",
+   "updated_at": "2026-12-16T15:25:41.465Z",
+   "position": 776,
+   "description": null,
+   "showcase": false,
+   "start_date": "2026-11-16",
+   "group_id": "8nh7rvvs6mjh",
+   "page_id": "lfz25gyhcpjf",
+   "group": false,
+   "only_show_if_degraded": false
+  }
+ ]
+}

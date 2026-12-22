@@ -1,0 +1,32 @@
+{
+ "error": [],
+ "result": {
+  "PEARLUSD": {
+   "altname": "PEARLUSD",
+   "wsname": "PEARL/USD",
+   "aclass_base": "currency",
+   "base": "PEARL",
+   "aclass_quote": "currency",
+   "quote": "ZUSD",
+   "lot": "unit5",
+   "cost_decimals": 5,
+   "pair_decimals": 4,
+   "lot_decimals": 5,
+   "lot_multiplier": 1,
+   "leverage_buy": [],
+   "leverage_sell": [],
+   "fees": [],
+   "fees_maker": [],
+   "fee_volume_currency": "ZUSD",
+   "margin_call": 80,
+   "margin_stop": 40,
+   "ordermin": "3",
+   "costmin": "0.5",
+   "tick_size": "0.0001",
+   "status": "online",
+   "execution_venue": "international",
+   "long_position_limit": 0,
+   "short_position_limit": 0
+  }
+ }
+}

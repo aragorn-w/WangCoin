@@ -1,0 +1,111 @@
+{
+ "stats": {
+  "wallet": "prl1testaddress",
+  "lastShare": "1797915605000",
+  "acceptedShares": "6000",
+  "hashes": "2000005000",
+  "rejectedShares": "9",
+  "email": null,
+  "paymentEnabled": true,
+  "paymentThreshold": "1000000000",
+  "unlocked": 448000001,
+  "locked": 1169000002,
+  "hashrateAvg": {
+   "24h": 125000000005000,
+   "6h": 126000000005000,
+   "1h": 127000000005000
+  }
+ },
+ "workers": [
+  {
+   "name": "w0",
+   "loginTime": "1797900000000",
+   "region": "eu1",
+   "port": "3361",
+   "firstConnect": "1797900000000",
+   "lastShare": "1797915600000",
+   "acceptedShares": "1000",
+   "hashes": "2000000000",
+   "rejectedShares": "9",
+   "minerDevices": "[]",
+   "hashrateAvg": {
+    "24h": 125000000000000,
+    "6h": 126000000000000,
+    "1h": 127000000000000
+   }
+  },
+  {
+   "name": "w1",
+   "loginTime": "1797900000000",
+   "region": "eu1",
+   "port": "3361",
+   "firstConnect": "1797900000000",
+   "lastShare": "1797915600001",
+   "acceptedShares": "1001",
+   "hashes": "2000000001",
+   "minerDevices": "[]",
+   "hashrateAvg": {
+    "24h": 125000000000001,
+    "6h": 126000000000001,
+    "1h": 127000000000001
+   }
+  },
+  {
+   "name": "w2",
+   "loginTime": "1797900000000",
+   "region": "eu1",
+   "port": "3361",
+   "firstConnect": "1797900000000",
+   "lastShare": "1797915600002",
+   "acceptedShares": "1002",
+   "hashes": "2000000002",
+   "minerDevices": "[]",
+   "hashrateAvg": {
+    "24h": 125000000000002,
+    "6h": 126000000000002,
+    "1h": 127000000000002
+   }
+  },
+  {
+   "name": "w3",
+   "loginTime": "1797900000000",
+   "region": "eu1",
+   "port": "3361",
+   "firstConnect": "1797900000000",
+   "lastShare": "1797915600003",
+   "acceptedShares": "1003",
+   "hashes": "2000000003",
+   "rejectedShares": "9",
+   "minerDevices": "[]",
+   "hashrateAvg": {
+    "24h": 125000000000003,
+    "6h": 126000000000003,
+    "1h": 127000000000003
+   }
+  },
+  {
+   "name": "w4",
+   "loginTime": "1797900000000",
+   "region": "eu1",
+   "port": "3361",
+   "firstConnect": "1797900000000",
+   "lastShare": "1797915600004",
+   "acceptedShares": "1004",
+   "hashes": "2000000004",
+   "minerDevices": "[]",
+   "hashrateAvg": {
+    "24h": 125000000000004,
+    "6h": 126000000000004,
+    "1h": 127000000000004
+   }
+  }
+ ],
+ "payments": [
+  "1797900000001:made-up-txid-0:600000000",
+  "1797890000001:made-up-txid-1:612345678",
+  "1797880000001:made-up-txid-2:624691356",
+  "1797870000001:made-up-txid-3:637037034",
+  "1797860000001:made-up-txid-4:649382712"
+ ],
+ "soloBlocks": []
+}

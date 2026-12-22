@@ -2,7 +2,8 @@
 # usage: wangcoin-pause NAME TIME [GPU-UUID...]
 #
 # Stops the miners and keeps them off the GPUs (or off the ones named) for TIME: 90m, 8h,
-# 2d, or "infinity". Returns when they are gone, so that nvidia-smi shows what is left.
+# 2d; at most seven days, so that a forgotten one ends. Returns when they are gone, so
+# that nvidia-smi shows what is left.
 # For programs that look for an empty GPU before they start: gpu-job itself needs no pause.
 # It ends after TIME, with `wangcoin-resume NAME`, or at a reboot. NAME says whose pause
 # this is, for example your project: pauses with other names go on beside it, the same
@@ -20,11 +21,16 @@ name=$1 time=$2
 shift 2
 case $name in '' | *[!a-z0-9-]*) usage ;; esac
 [ ${#name} -le 100 ] || usage # systemd's names are limited
+number=${time%?}
+case $number in '' | 0* | *[!0-9]* | ???????*) usage ;; esac
 case $time in
-infinity) ;;
-*[smhd]) case ${time%?} in '' | 0* | *[!0-9]*) usage ;; esac ;;
+*s) seconds=$number ;;
+*m) seconds=$((number * 60)) ;;
+*h) seconds=$((number * 3600)) ;;
+*d) seconds=$((number * 86400)) ;;
 *) usage ;;
 esac
+[ "$seconds" -le 604800 ] || usage
 cards=
 for card; do
     case $card in GPU-*[!A-Za-z0-9-]*) usage ;; GPU-?*) cards=${cards:+$cards,}$card ;; *) usage ;; esac

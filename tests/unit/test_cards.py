@@ -147,6 +147,76 @@ def test_malformed_hold_counts(host, text):
     assert only_hold_counts(host)
 
 
+PAUSED = "/user.slice/app.slice/wangcoin-pause-my-own.service"
+
+
+@pytest.mark.parametrize(
+    "kind,target,pause",
+    [
+        ("cgroup", PAUSED, True),
+        ("cgroup", "/wangcoin-pause-a.service", True),
+        ("cgroup", f"{PAUSED}/x.scope", False),
+        ("cgroup", "/system.slice/my-wangcoin-pause-a.service", False),
+        ("sticky", "wangcoin-pause-a.service", False),
+        ("cgroup", SCOPE, False),
+    ],
+)
+def test_is_pause(host, kind, target, pause):
+    host.hold(0, kind, target)
+    assert [cards.is_pause(hold) for hold in cards.holds(host.paths, "0")] == [pause]
+
+
+@pytest.mark.parametrize(
+    "held,paused",
+    [
+        ([], False),
+        ([("READ", PAUSED)], True),
+        ([("READ", PAUSED), ("READ", "/wangcoin-pause-b.service")], True),
+        ([("READ", PAUSED), ("READ", SCOPE)], False),
+        ([("WRITE", PAUSED)], False),
+        ([("READ", f"{PAUSED} ")], False),
+        ([("READ", f"{PAUSED}\r")], False),
+        ([("READ", None)], False),  # its holder has gone, or another system has it
+    ],
+)
+def test_only_paused(host, held, paused):
+    proc = host.root / "proc-of-the-test"
+    proc.mkdir()
+    at = (host.paths.state / "cards/2").stat()
+    place = f"{os.major(at.st_dev):02x}:{os.minor(at.st_dev):02x}"
+    lines = [f"1: FLOCK  ADVISORY  WRITE 9 {place}:{at.st_ino + 1} 0 EOF"]
+    for pid, (kind, cgroup) in enumerate(held, 100):
+        lines.append(f"2: FLOCK  ADVISORY  {kind}  {pid} {place}:{at.st_ino} 0 EOF")
+        if cgroup:
+            (proc / str(pid)).mkdir()
+            (proc / f"{pid}/cgroup").write_bytes(f"0::{cgroup}\n".encode())
+    (proc / "locks").write_text("\n".join(lines) + "\n")
+    assert cards.only_paused(host.changed(locks=proc / "locks"), 2) is paused
+
+
+def test_only_paused_beside_a_process_with_an_odd_name(host):
+    proc = host.root / "proc-of-the-test"
+    (proc / "100").mkdir(parents=True)
+    (proc / "100/cgroup").write_bytes(b"0::/\xff.service\n")
+    at = (host.paths.state / "cards/2").stat()
+    place = f"{os.major(at.st_dev):02x}:{os.minor(at.st_dev):02x}:{at.st_ino}"
+    (proc / "locks").write_text(f"1: FLOCK  ADVISORY  READ 100 {place} 0 EOF\n")
+    assert not cards.only_paused(host.changed(locks=proc / "locks"), 2)
+
+
+def test_only_paused_when_nobody_can_tell(host):
+    assert not cards.only_paused(host.changed(locks=host.root / "none"), 2)
+    (host.paths.state / "cards/2").unlink()
+    assert not cards.only_paused(host.paths, 2)
+
+
+def test_only_paused_with_a_real_lock(host):
+    p = host.changed(locks=Path("/proc/locks"))
+    assert not cards.only_paused(p, 2)
+    with host.locked(p.state / "cards/2", shared=True):  # by this test: no pause
+        assert not cards.only_paused(p, 2)
+
+
 @pytest.mark.parametrize("data", [b"", b"\0" * 60, b"\xff\n"])
 def test_malformed_hold_from_an_earlier_boot_goes(host, data):
     """What a power cut can leave behind; the name still tells the boot."""

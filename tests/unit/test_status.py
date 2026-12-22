@@ -634,7 +634,13 @@ def test_json(files, monkeypatch, capsys):
 
 def test_not_installed(files, capsys):
     shutil.rmtree(files.p.state / "cards")
-    for argv in ([], ["--json"], ["--release", "2"], ["--clear-error", "2"]):
+    for argv in (
+        [],
+        ["--json"],
+        ["--free"],
+        ["--release", "2"],
+        ["--clear-error", "2"],
+    ):
         assert main(files, *argv) == 1
         assert capsys.readouterr() == ("", "wangcoin is not installed\n")
 
@@ -776,13 +782,26 @@ def test_release_that_fails(files, capsys):
         ["--clear-error", "maintenance"],
         ["--json", "--clear-error", "2"],
         ["2"],
+        ["--free", "--json"],
+        ["--free", ""],
+        ["--free", "0"],
+        ["--free", "GPU-"],
+        ["--free", "GPU-xyz"],
+        ["--free", "GPU--"],
+        ["--free", "GPU-aaaaaaaaa"],
+        ["--free", uuid("a").upper()],
+        ["--free", f"{uuid('a')}0"],
+        ["--free", uuid("a"), "2"],
+        ["--free", f"{uuid('a')},{uuid('b')}"],
     ],
 )
 def test_wrong_usage(files, capsys, argv):
     hold = files.host.hold(2)
     with pytest.raises(SystemExit) as end:
         main(files, *argv)
-    assert end.value.code == 2
+    assert end.value.code == 64
+    out, err = capsys.readouterr()
+    assert out == "" and "usage: wangcoin-status" in err
     assert hold.exists() and (files.p.state / "enabled").exists()
 
 
@@ -814,6 +833,396 @@ def test_program_finds_its_package(tmp_path, installed):
     assert done.stdout.startswith("usage: wangcoin-status ")
     # `sudo wangcoin-status` must not leave files that `install.py check` reports.
     assert not list(tmp_path.rglob("__pycache__"))
+
+
+# --free
+
+CARD = [uuid(letter) for letter in "cdab"]  # by number
+SAMPLER = """\
+import json, pathlib, sys, time
+(state,) = sys.argv[1:]
+root = pathlib.Path(state).parent
+with (root / "sampled").open("a") as log:
+    log.write("x")
+told = json.loads((root / "sampler.json").read_text())
+for file, text in told["names"].items():
+    pathlib.Path(file).write_text(text)
+time.sleep(told["sleeps"])
+print(told["says"])
+sys.exit(told["status"])
+"""
+
+
+class Free:
+    """A host on which nothing uses a card. The controller is there, unless ended()."""
+
+    def __init__(self, files, monkeypatch, capsys):
+        self.files, self.host, self.capsys = files, files.host, capsys
+        # the locks as the kernel lists them: nothing here takes one to look
+        self.p = files.host.changed(locks=Path("/proc/locks"))
+        self.settings = files.host.root / "host.json"
+        settings = {name: str(files.host.root / name) for name in ("claims", "pause")}
+        self.settings.write_text(json.dumps(settings))
+        self.controller()
+        self.sampler()
+        sampler = files.host.root / "sampler.py"
+        sampler.write_text(SAMPLER)
+        monkeypatch.setattr(status, "SAMPLER", sampler)
+        monkeypatch.setattr(time, "time", lambda: NOW)
+
+    def controller(self, age=2, known=range(4), **used) -> None:
+        """What it said `age` seconds ago; who uses card 2: `n2="..."`."""
+        self.files.controller(age)
+        file = self.files.state / "status.json"
+        found = {CARD[n]: used.get(f"n{n}") for n in known}
+        self.files.json(file, json.loads(file.read_text()) | {"used": found})
+
+    def ended(self) -> None:
+        shutil.rmtree(self.p.run)
+
+    def sampler(self, pids=(), why="", status=0, sleeps=0, names=(), says=None) -> None:
+        """What the next samples find: `pids` on card 2."""
+        gpus = {name: {"pids": list(pids) if name == CARD[2] else []} for name in CARD}
+        out = {"ok": False, "why": why} if why else {"ok": True, "gpus": gpus}
+        out = json.dumps(out) if says is None else says
+        told = {"says": out, "status": status, "sleeps": sleeps, "names": dict(names)}
+        (self.host.root / "sampler.json").write_text(json.dumps(told))
+
+    def sampled(self) -> int:
+        log = self.host.root / "sampled"
+        return len(log.read_text()) if log.exists() else 0
+
+    def miner(self, minor, populated=True) -> Path:
+        return self.host.cgroup(f"/wangcoin.slice/{miner_unit(minor)}", populated)
+
+    def ask(self, *words) -> tuple[int, list[str], list[str]]:
+        argv = ["--free", *words]
+        code = status.main(argv, self.p, self.files.profiles, self.settings)
+        out, err = self.capsys.readouterr()
+        return code, out.splitlines(), err.splitlines()
+
+    def cards(self) -> list[int]:
+        """The numbers of the free cards. Both ways to ask have to agree."""
+        code, names, err = self.ask()
+        assert code == (0 if names else 1) and err == []
+        for name in CARD:
+            code, out, err = self.ask(name)
+            assert out == [] and (code, len(err)) == (
+                (0, 0) if name in names else (1, 1)
+            )
+        return [CARD.index(name) for name in names]
+
+    def why(self, minor) -> str:
+        """The reason why a card is not free."""
+        code, out, (line,) = self.ask(CARD[minor])
+        assert (code, out) == (1, []) and line.startswith(
+            f"card {minor} ({CARD[minor]}): "
+        )
+        return line.partition("): ")[2]
+
+
+@pytest.fixture
+def ask(files, monkeypatch, capsys):
+    return Free(files, monkeypatch, capsys)
+
+
+@pytest.fixture(params=["controller", "alone"])
+def both(ask, request):
+    """With the controller's help and without it."""
+    if request.param == "alone":
+        ask.ended()
+    return ask
+
+
+def test_free_beside_miners(ask):
+    """Mined on, waiting for its ten minutes, or out after a GPU error: only miners care."""
+    ask.miner(0)
+    (ask.files.state / "gpu-error/3").write_text("Xid 79\n")
+    ask.controller(n2="process 71 uses it")
+    with ask.host.locked(ask.p.state / "cards/0"):  # as its miner does
+        assert ask.cards() == [0, 1, 3]
+    assert ask.why(2) == "process 71 uses it"
+    assert ask.sampled() == 0
+
+
+def test_free_none(both):
+    (both.host.root / "pause").touch()
+    assert both.ask() == (1, [], [])
+    assert "announced" in both.why(1)
+
+
+def test_free_all_that_are_named(ask):
+    ask.controller(n1="process 71 uses it")
+    assert ask.ask(CARD[0], CARD[2], CARD[3], CARD[0]) == (0, [], [])
+    ask.host.hold(3, "sticky", "wolf")
+    code, out, err = ask.ask(*CARD)
+    assert (code, out) == (1, [])
+    assert err == [
+        f"card 1 ({CARD[1]}): process 71 uses it",
+        f"card 3 ({CARD[3]}): held by wolf",
+    ]
+    assert ask.ask(CARD[1], CARD[1][:12]) == (1, [], err[:1])
+    assert ask.ask(CARD[1], "--free", CARD[0]) == (1, [], err[:1])
+
+
+def test_free_by_the_beginning_of_a_uuid(ask):
+    """As CUDA_VISIBLE_DEVICES takes them."""
+    ask.host.hold(2, "sticky", "wolf")
+    short = CARD[2][:8]
+    assert ask.ask(CARD[1][:5]) == (0, [], [])
+    assert ask.ask(short, CARD[1][:5]) == (1, [], [f"card 2 ({short}): held by wolf"])
+    other = f"{CARD[2][:-1]}1"  # and now two cards begin like that
+    ask.host.gpu("0000:c1:00", other, 4)
+    code, out, (line,) = ask.ask(short)
+    assert (code, out) == (64, []) and short in line and "more than one card" in line
+    assert ask.ask(CARD[2])[0] == 1
+
+
+def test_free_a_card_that_is_not_there(both):
+    missing = uuid("f")
+    code, out, err = both.ask(CARD[1], missing)
+    assert (code, out) == (1, []) and err == [
+        f"{missing}: the driver lists no such card"
+    ]
+    (both.host.root / "pause").touch()
+    code, out, err = both.ask(missing, CARD[1])
+    assert (code, out, len(err)) == (1, [], 2)
+
+
+def test_free_not_with_a_registration(both):
+    """At once, and not only when the controller has seen it."""
+    both.host.cgroup("/system.slice/x.scope", True)
+    both.host.hold(1)
+    both.host.hold(2, target="/system.slice/ended.scope")
+    both.host.hold(3, "sticky", "old", boot=EARLIER_BOOT)
+    assert both.cards() == [0, 2, 3]
+    assert both.why(1) == "job in x.scope"
+    (both.p.state / "holds/0/odd").write_text("")
+    both.host.cgroup("/system.slice/x.scope", False)
+    assert both.cards() == [1, 2, 3]
+    folder = both.p.state / "holds/3"
+    folder.chmod(0)
+    try:
+        assert both.cards() == [1, 2]
+    finally:
+        folder.chmod(0o755)
+    assert len(os.listdir(both.p.state / "holds/2")) == 1  # it does not tidy up
+
+
+def test_free_not_while_a_job_holds_the_lock(both):
+    lock = both.p.state / "cards/1"
+    with both.host.locked(lock, shared=True):
+        assert both.cards() == [0, 2, 3]
+        assert both.why(1) == "a job holds its lock"
+    with both.host.locked(lock):  # the installer, since no miner is there
+        assert both.cards() == [0, 2, 3]
+    assert both.cards() == [0, 1, 2, 3]
+
+
+def test_free_during_a_pause(both, monkeypatch):
+    """It keeps miners away, and nobody else."""
+    pause = "/user.slice/app.slice/wangcoin-pause-a.service"
+    both.host.cgroup(pause, True)
+    for card in (1, 2):
+        both.host.hold(card, target=pause)
+    with both.host.locked(both.p.state / "cards/1", shared=True):
+        assert both.cards() == [0, 2, 3]
+        monkeypatch.setattr(status, "only_paused", lambda p, minor: minor == 1)
+        assert both.cards() == [0, 1, 2, 3]
+        both.host.cgroup("/system.slice/x.scope", True)
+        both.host.hold(1)
+        assert both.cards() == [0, 2, 3]
+        assert both.why(1) == "job in x.scope"
+
+
+def test_free_not_with_a_miner_that_nobody_can_judge(both):
+    events = both.miner(1) / "cgroup.events"
+    events.write_text("")
+    assert both.cards() == [0, 2, 3]
+    assert "nobody can tell" in both.why(1)
+
+
+def test_free_not_with_a_claim(both):
+    folder = both.host.root / "claims"
+    folder.mkdir()
+    (folder / "old").write_text(f"{EARLIER_BOOT}\n")
+    assert both.cards() == [0, 1, 2, 3]
+    (folder / "wolf").write_text(f"{BOOT}\n")
+    assert both.cards() == []  # it has yet to say which cards it takes
+    assert "wolf" in both.why(0)
+    both.host.hold(3, "sticky", "wolf")
+    both.host.hold(1, "sticky", "wolf")
+    assert both.cards() == [0, 2]
+    (folder / "other").write_text(f"{BOOT}\n")
+    assert both.cards() == [] and both.why(0) == "GPU claim other"
+
+
+def test_free_not_during_maintenance(both):
+    both.host.hold("maintenance", "sticky", "x")
+    assert both.cards() == [] and both.why(0) == "maintenance"
+
+
+def test_free_not_while_maintenance_holds_the_sampler(both):
+    """It may have done so only a moment ago."""
+    with both.host.locked(both.p.state / "sampler", shared=True):
+        assert both.cards() == []
+        assert both.why(0) == "maintenance holds the sampler"
+
+
+def test_free_while_the_controller_takes_a_sample(ask):
+    with ask.host.locked(ask.p.state / "sampler"):
+        assert ask.cards() == [0, 1, 2, 3]
+
+
+def test_free_not_while_packages_are_installed(both):
+    with (both.p.dpkg / "lock").open("w") as file:
+        fcntl.lockf(file, fcntl.LOCK_EX)
+        assert both.cards() == []
+        assert both.why(3) == "packages are being installed"
+    assert both.cards() == [0, 1, 2, 3]
+
+
+def test_free_not_without_a_lock_file(both):
+    """Then wangcoin does not know who uses the card."""
+    (both.p.state / "cards/3").unlink()
+    assert both.cards() == [0, 1, 2] and "install.py update" in both.why(3)
+
+
+def test_free_not_what_the_controller_does_not_know(ask):
+    ask.controller(known=range(3))
+    assert ask.cards() == [0, 1, 2]
+    assert ask.why(3) == "the controller does not know it yet"
+    ask.files.controller()  # it says nothing about any card
+    assert ask.cards() == []
+
+
+@pytest.mark.parametrize("age", [21, -21, None])
+def test_free_not_while_the_controller_starts_or_hangs(ask, age):
+    """It would take the lock of our sampler for maintenance and stop all miners."""
+    ask.controller(age or 0)
+    if age is None:
+        (ask.files.state / "status.json").write_text("{")
+    assert ask.cards() == [] and ask.sampled() == 0
+    assert ask.why(0) == "no GPU sample: the controller does not answer"
+
+
+def test_free_without_the_controller(ask):
+    """It does not ask what that said last."""
+    ask.controller(n0="process 1 uses it")
+    (ask.files.state / "status.json").chmod(0)
+    ask.ended()
+    ask.sampler(pids=[4711])
+    code, names, _ = ask.ask()
+    assert (code, names, ask.sampled()) == (0, [CARD[0], CARD[1], CARD[3]], 1)
+    assert ask.why(2) == "process 4711 uses it"
+
+
+def test_free_not_beside_a_miner_that_outlived_the_controller(ask):
+    """gpu-job would not get the card."""
+    ask.miner(2)
+    assert ask.cards() == [0, 1, 2, 3]
+    ask.ended()
+    assert ask.cards() == [0, 1, 3] and "has not ended" in ask.why(2)
+
+
+@pytest.mark.parametrize(
+    "given, reason",
+    [
+        ({"why": "maintenance", "status": 3}, "maintenance holds the sampler"),
+        ({"why": "nvml: x", "status": 3}, "no GPU sample: nvml: x"),
+        ({"status": 1}, "no GPU sample: the sampler gave no answer"),
+        ({"says": ""}, "no GPU sample: the sampler gave no answer"),
+        ({"says": "[]"}, "no GPU sample: the sampler gave no answer"),
+        ({"says": "{}"}, "no GPU sample: the sampler gave no answer"),
+        ({"says": '{"ok": true}'}, "no GPU sample: the sampler gave no answer"),
+        ({"says": '{"ok": false, "why": null}'}, "no GPU sample: None"),
+        ({"says": '{"ok": true, "gpus": {}}'}, "the driver does not list it"),
+    ],
+)
+def test_free_not_without_a_sample(ask, given, reason):
+    ask.ended()
+    ask.sampler(**given)
+    assert ask.cards() == [] and ask.why(0) == reason
+
+
+def test_free_with_a_sampler_that_hangs(ask, monkeypatch):
+    monkeypatch.setattr(status, "SAMPLER_S", 0.2)
+    ask.ended()
+    ask.sampler(sleeps=30)
+    begin = time.monotonic()
+    assert ask.why(0) == "no GPU sample: the sampler gave no answer"
+    assert time.monotonic() - begin < 3
+
+
+def test_free_after_a_boot(ask):
+    """The driver knows no UUID until something, here the sampler, has opened the GPUs."""
+    ask.ended()
+    texts = {str(file): file.read_text() for file in ask.p.gpus.glob("*/information")}
+    for file, text in texts.items():
+        Path(file).write_text(text.replace("GPU UUID: \t GPU-", "GPU UUID: \t GPU-?"))
+    ask.sampler(names=texts)
+    assert ask.cards() == [0, 1, 2, 3]
+
+
+def test_free_with_the_real_sampler(ask, monkeypatch, tmp_path):
+    """It stops at the lock, before it has opened a GPU, and leaves nothing among the
+    installed files, not even if root runs it."""
+    lib = tmp_path / "lib/wangcoin"
+    shutil.copytree(SRC / "wangcoin", lib, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(status, "SAMPLER", lib / controller.SAMPLER.name)
+    ask.ended()
+    with ask.host.locked(ask.p.state / "sampler"):
+        assert ask.why(0) == "maintenance holds the sampler"
+    assert not list(tmp_path.rglob("__pycache__"))
+
+
+def test_free_leaves_no_trace(both):
+    both.host.hold(2, target="/system.slice/ended.scope")
+
+    def found() -> dict:
+        files = sorted(both.p.state.rglob("*"))
+        return {file: (file.stat().st_mtime_ns, file.stat().st_mode) for file in files}
+
+    before = found()
+    assert both.cards() == [0, 1, 2, 3]
+    assert found() == before
+    for minor in range(4):
+        assert controller.lock_is_free(both.p.state / f"cards/{minor}")
+    assert controller.lock_is_free(both.p.state / "sampler")
+    assert not list(both.host.root.rglob("__pycache__"))
+
+
+def test_free_takes_no_lock(both, monkeypatch):
+    """Not even for a moment: a miner about to start would be refused, and a card would
+    wait ten more minutes."""
+
+    def flock(*_):
+        raise AssertionError("it takes a lock")
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    assert both.ask()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "content",
+    [None, b"{", b"\xff", b"{}", b"[]", b"1", b'{"claims": 1, "pause": "/x"}']
+    + [b'{"claims": "/x", "pause": "x"}', b'{"claims": "/x\\u0000", "pause": "/x"}']
+    + [b'{"claims": "/x\\ud800", "pause": "/x"}'],
+)
+def test_free_when_something_cannot_be_read(both, content):
+    both.settings.unlink()
+    if content:
+        both.settings.write_bytes(content)
+    for words in ([], [CARD[0]]):
+        code, out, (line,) = both.ask(*words)
+        assert (code, out) == (1, []) and line.startswith("wangcoin-status: ")
+
+
+def test_free_is_explained(files, capsys):
+    with pytest.raises(SystemExit):
+        main(files, "--help")
+    text = " ".join(capsys.readouterr().out.split())
+    assert "--free [UUID ...]" in text and "apart from miners" in text
 
 
 # wangcoin-start and wangcoin-stop

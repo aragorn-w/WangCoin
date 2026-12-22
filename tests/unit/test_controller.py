@@ -424,11 +424,13 @@ class Machine:
         permit = self.permit(minor)
         self.calls.append(f"start {minor}: {(permit or 'no permit').strip()}")
         unit = self.miner(minor)
-        if permit is None or not (self.p.state / "enabled").exists():
-            return  # the unit's conditions
+        if not (self.p.state / "enabled").exists():
+            return  # the unit's condition
         self.serial += 1
         number = self.serial
         unit |= {"ActiveState": "active", "InvocationID": f"{number:032x}"}
+        if permit is None:
+            return self.ends(minor, 226)  # its sandbox shows the permit
         unit |= {"ExecMainCode": "0", "ExecMainStatus": "0", "Result": "success"}
         self.network(minor)["ActiveState"] = "active"
         self.populate(minor, 100 + number, 200 + number)
@@ -787,6 +789,88 @@ def test_a_gpu_the_driver_names_later(m):
     m.jump(600)
     m.tick()
     assert "start 0: mine fake" in m.calls
+
+
+def swap(m, *minors):
+    """The driver module was loaded again and has numbered the GPUs in another order."""
+    for old, new in zip(minors, minors[1:] + minors[:1], strict=True):
+        file = m.p.gpus / f"{SLOTS[old]}.0/information"
+        text = re.sub("(Device Minor: .*?)[0-9]+", rf"\g<1>{new}", file.read_text())
+        file.write_text(text)
+
+
+@pytest.mark.parametrize("minors", [(0, 1), (3, 0, 2)])
+def test_a_driver_that_numbers_the_cards_anew_ends_the_controller(m, minors):
+    """Every card would be judged by the processes of another one. systemd starts the
+    controller again."""
+    m.begin()
+    m.tick()
+    swap(m, *minors)
+    m.refuses = "nvml: x"  # it does not wait for the next good sample
+    with pytest.raises(RuntimeError, match="number"):
+        m.tick()
+    m.refuses = None
+    m.restart()
+    new = {minor: SLOTS[minor] for minor in range(4)}
+    new |= {b: SLOTS[a] for a, b in zip(minors, minors[1:] + minors[:1], strict=True)}
+    letters = {minor: GPUS[slot][0] for minor, slot in new.items()}
+    found = {minor: card.uuid for minor, card in m.controller.cards.items()}
+    assert found == {minor: uuid(letter) for minor, letter in letters.items()}
+
+
+def test_cards_numbered_anew_before_the_driver_knows_their_names(m):
+    m.begin()
+    m.tick()
+    swap(m, 0, 1)
+    for file in m.p.gpus.glob("*/information"):
+        file.write_text(re.sub("GPU-.*", "GPU-????????-????", file.read_text()))
+    with pytest.raises(RuntimeError, match="number"):
+        m.tick()
+
+
+def test_cards_numbered_anew_while_a_new_card_is_looked_for(m, monkeypatch):
+    m.begin()
+    m.tick()
+    look = m.controller._find_cards
+    swap(m, 0, 1)
+    with pytest.raises(RuntimeError, match="number"):
+        look()
+
+
+def test_another_card_with_a_known_number(m):
+    m.begin()
+    m.tick()
+    file = m.p.gpus / f"{SLOTS[0]}.0/information"
+    file.write_text(file.read_text().replace(CARD_0, uuid("e")))
+    with pytest.raises(RuntimeError, match="number"):
+        m.tick()
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_a_card_with_a_new_number_that_no_card_had(m, unknown):
+    m.begin()
+    m.tick()
+    if unknown:
+        (m.p.state / "cards/7").touch()
+        m.restart()
+    file = m.p.gpus / f"{SLOTS[0]}.0/information"
+    file.write_text(file.read_text().replace("Minor: \t 0", "Minor: \t 7"))
+    with pytest.raises(RuntimeError, match="number"):
+        m.tick()
+
+
+def test_a_driver_that_names_no_card_for_a_while(m):
+    """As after it was loaded again, until something has opened the GPUs."""
+    m.begin()
+    m.tick()
+    texts = {file: file.read_text() for file in m.p.gpus.glob("*/information")}
+    for file, text in texts.items():
+        file.write_text(re.sub("GPU-.*", "GPU-????????-????", text))
+    m.tick(11)
+    for file, text in texts.items():
+        file.write_text(text)
+    m.tick(11)
+    assert m.controller.cards.keys() == {0, 1, 2, 3}
 
 
 def test_a_pause_file_nobody_can_look_for(m):
@@ -1357,6 +1441,87 @@ def test_no_decision_for_an_hour_alerts_once(m):
     assert len(m.sent) == 1
 
 
+LEFT = "a live test was left behind"
+
+
+@pytest.mark.parametrize("decision", ["ended", "missing"])
+def test_a_live_test_that_was_left_behind(m, decision):
+    """The market job is off then, and nothing else says that mining stands still."""
+    (m.p.state / "live-test").touch()
+    m.decide(until=60)
+    m.begin()
+    m.tick(19)
+    if decision == "missing":
+        (m.p.state / "money/decision.json").unlink()
+    m.tick(199)  # 594 s without
+    assert m.sent == []
+    m.tick(3)
+    assert len(m.sent) == 1 and m.sent[0][1].startswith(LEFT)
+    m.jump(3 * 3600)
+    m.tick(3)
+    m.restart()
+    m.jump(3600)
+    m.tick(3)
+    assert len(m.sent) == 1
+    # and another one on the same day, so soon that no tick saw the time in between
+    os.utime(m.p.state / "live-test", (m.time, m.time))
+    m.tick(200)
+    assert len(m.sent) == 1
+    m.tick(3)
+    assert len(m.sent) == 2
+
+
+def test_a_live_test_that_ends_when_it_would_be_reported(m):
+    file = m.p.state / "live-test"
+    file.touch()
+    m.decide(until=0)
+    m.begin()
+    m.jump(597)
+    real = m.controller._idle_time
+    m.controller._idle_time = lambda live: file.unlink() or real(live)
+    m.tick()
+    assert m.sent == [] and m.controller.queue == []
+
+
+def test_a_live_test_that_goes_on(m):
+    (m.p.state / "live-test").touch()
+    m.begin()
+    for _ in range(5):
+        m.jump(3000)
+        m.decide()
+        m.tick()
+        m.decide(until=0)  # one that it is late to renew
+        m.tick(190)
+    assert m.sent == []
+
+
+def test_a_live_test_that_has_ended(m):
+    """The market job has its hour for the next decision."""
+    (m.p.state / "live-test").touch()
+    m.decide(until=0)
+    m.begin()
+    m.tick(100)
+    (m.p.state / "live-test").unlink()
+    m.jump(3500)
+    m.tick(2)
+    assert m.sent == []
+    (m.p.state / "live-test").touch()  # and the next live test its ten minutes
+    m.tick(100)
+    assert m.sent == []
+
+
+def test_a_live_test_left_behind_while_mining_is_switched_off(m):
+    (m.p.state / "live-test").touch()
+    m.decide(until=0)
+    (m.p.state / "enabled").unlink()
+    m.begin()
+    m.jump(5000)
+    m.tick(3)
+    (m.p.state / "enabled").touch()
+    m.tick(199)
+    assert m.sent == []
+
+
 def test_only_the_cards_it_names(m):
     m.decide(cards=[2])
     m.begin()
@@ -1438,13 +1603,61 @@ def test_killed_for_memory_is_a_failure_and_evicted_is_not(m):
     assert [m.controller.cards[n].fails for n in (0, 1)] == [1, 0]
 
 
-def test_a_permit_that_vanished_before_the_start(m):
+@pytest.mark.parametrize("runs", [True, False])
+def test_a_permit_that_vanished_before_the_start(m, runs):
+    """Then systemd cannot set up the sandbox, which else is a broken installation. Or
+    the start is taken back before that."""
+    m.decide(cards=[0])
     m.begin()
     m.tick()
-    m.start = lambda minor: (m.p.run / f"permit/{minor}").unlink()
-    m.jump(597)
-    m.tick(2)
-    assert m.controller.cards[0].fails == 0 and not m.controller.cards[0].running
+    start = m.start
+
+    def vanishes(minor):
+        (m.p.run / f"permit/{minor}").unlink()
+        if runs:
+            start(minor)
+
+    m.start = vanishes
+    for n in range(5):
+        m.jump(597)
+        m.tick(2)
+        assert not runs or m.serial == n + 1
+        assert m.miner(0)["ExecMainStatus"] == ("226" if runs else "0")
+        assert m.controller.cards[0].fails == 0 and not m.controller.cards[0].running
+    assert m.sent == []
+
+
+def test_a_start_that_the_controller_did_not_ask_for(m):
+    """Somebody else's, or the one that systemd has queued after a `systemctl restart`
+    of the controller. Without a permit it fails, and that is nobody's fault."""
+    m.until_mining()
+    m.restart()
+    for n in range(5):
+        for minor in range(4):
+            m.start(minor)
+        assert m.miner(0)["ExecMainStatus"] == "226" and m.serial == 4 * (n + 2)
+        m.tick()
+    m.calls.clear()
+    m.jump(588)
+    m.tick()
+    assert m.calls == [f"start {n}: mine fake" for n in range(4)]
+    m.tick()
+    assert all(m.pids.values()) and m.sent == []
+    assert [card.fails for card in m.controller.cards.values()] == [0] * 4
+
+
+def test_such_a_start_between_two_of_our_own(m):
+    m.decide(cards=[0])
+    m.begin()
+    m.tick()
+    for _ in range(3):
+        m.jump(597)
+        m.tick()
+        m.ends(0, 75)
+        m.tick()
+        m.start(0)
+        m.tick()
+    assert m.controller.cards[0].fails == 0 and m.sent == []
 
 
 def test_ended_with_0(m):
@@ -1859,6 +2072,71 @@ def test_a_cursor_the_journal_does_not_know(m):
     m.jump(60)
     m.tick(2)
     assert m.status(3)["doing"] == "out"
+
+
+# Controller: what `wangcoin-status --free` reads
+
+
+def test_who_uses_a_card(m):
+    """Nobody, if only wangcoin itself keeps a card from mining."""
+
+    def used() -> list:
+        return [m.status()["used"][uuid(letter)] for letter in LETTERS.values()]
+
+    m.decide(cards=[0, 1, 2])
+    m.begin()
+    assert used() == ["not sampled yet"] * 4
+    m.tick()
+    assert used() == [None] * 4  # waiting, or off
+    m.jump(597)
+    m.tick(2)
+    assert m.status(0)["doing"] == "mining" and used() == [None] * 4
+    m.xid(f"NVRM: Xid (PCI:{SLOTS[1]}): 79, pid=1, GPU has fallen off the bus.")
+    m.gpus[uuid(LETTERS[2])] = gpu(71)
+    m.jump(60)
+    m.tick(3)
+    assert m.status(1)["doing"] == "out"
+    assert used() == [None, None, "process 71 uses it", None]
+    m.host.hold(1, "sticky", "wolf")
+    m.tick()
+    assert used() == [None, "held by wolf", "process 71 uses it", None]
+
+
+def test_a_pause_is_nobodys_work(m, monkeypatch):
+    """wangcoin-pause: no miner, but the card is free for everybody else."""
+    pause = "/user.slice/app.slice/wangcoin-pause-a.service"
+    m.until_mining()
+    m.host.cgroup(pause, True)
+    m.host.hold(0, target=pause)
+    monkeypatch.setattr(controller, "only_paused", lambda p, minor: minor == 0)
+    m.stop(0)
+    with m.host.locked(m.p.state / "cards/0", shared=True):
+        m.tick(2)
+        assert m.status(0)["doing"] == "used"
+        assert m.status(0)["why"] == "job in wangcoin-pause-a.service"
+        assert m.status()["used"][CARD_0] is None
+        for file in (m.p.state / "holds/0").iterdir():
+            file.unlink()  # wangcoin-status --release, while the pause goes on
+        m.tick()
+        assert m.status(0)["why"] == "a job holds its lock"
+        assert m.status()["used"][CARD_0] is None
+        m.gpus[CARD_0] = gpu(71)
+        m.jump(30)
+        m.tick(3)
+        assert m.status()["used"][CARD_0] == "process 71 uses it"
+
+
+def test_after_one_failed_sample_nobody_can_tell_who_uses_a_card(m):
+    """The miners go on until the second."""
+    m.until_mining()
+    m.refuses = "nvml: x"
+    m.tick(2)
+    status = m.status()
+    assert status["cards"]["0"]["doing"] == "mining" and m.controller.bad_samples == 1
+    assert status["used"][CARD_0] == "no GPU sample: nvml: x"
+    m.refuses = None
+    m.tick(2)
+    assert m.status()["used"][CARD_0] is None
 
 
 # Controller: hours.jsonl

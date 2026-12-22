@@ -14,6 +14,7 @@ from pathlib import Path
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NAME = "(?:cgroup|sticky)-([0-9a-f]{8})-[0-9]+-[0-9a-f]{8}"  # of a registration
+PAUSE = r"/(?:.*/)?wangcoin-pause-[a-z0-9-]+\.service"  # the cgroup of a wangcoin-pause
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,31 @@ def clean(p: Paths, where: str) -> list[Hold]:
         else:
             hold.path.unlink(missing_ok=True)
     return rest
+
+
+def is_pause(h: Hold) -> bool:
+    """Whether it only keeps miners away: it is no work on a GPU."""
+    return h.kind == "cgroup" and bool(re.fullmatch(PAUSE, h.target))
+
+
+def only_paused(p: Paths, minor: int) -> bool:
+    """Whether a card's lock is held, and by nothing but pauses."""
+    try:
+        at = os.stat(p.state / "cards" / str(minor))
+        # Read twice: the kernel gives the list in pieces, and one lock can be left out.
+        text = p.locks.read_text() + p.locks.read_text()
+    except OSError:
+        return False
+    place = f"{os.major(at.st_dev):02x}:{os.minor(at.st_dev):02x}:{at.st_ino}"
+    holders = re.findall(rf"(\w+) +(-?\d+) {place} ", text)
+    for kind, pid in holders:
+        try:
+            cgroup = (p.locks.parent / pid / "cgroup").read_bytes().decode()
+        except (OSError, UnicodeError):
+            return False
+        if kind != "READ" or not re.fullmatch(f"0::{PAUSE}\n", cgroup):
+            return False
+    return bool(holders)
 
 
 def lock_is_free(path: Path) -> bool:

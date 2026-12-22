@@ -75,7 +75,7 @@ def test_pause(host, cards):
     assert host.active.exists()
 
 
-@pytest.mark.parametrize("time", ["30s", "90m", "2d", "infinity"])
+@pytest.mark.parametrize("time", ["30s", "604800s", "90m", "168h", "7d"])
 def test_times(host, time):
     assert host.run("wangcoin-pause", "a", time).returncode == 0
 
@@ -91,6 +91,11 @@ def test_times(host, time):
         ["a" * 101, "1h"],
         ["a", "1"],
         ["a", "0h"],
+        ["a", "infinity"],
+        ["a", "8d"],
+        ["a", "169h"],
+        ["a", "604801s"],
+        ["a", "9" * 30 + "s"],
         ["a", "1h x"],
         ["a", "1h\n2h"],
         ["a", "-1h"],

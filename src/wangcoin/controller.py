@@ -14,7 +14,7 @@ import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -29,9 +29,11 @@ from wangcoin.cards import (
     gpu_minors,
     gpu_slots,
     holds,
+    is_pause,
     live_claims,
     lock_is_free,
     miner_unit,
+    only_paused,
     populated,
 )
 
@@ -43,6 +45,7 @@ BUDGET_S = 10  # once a tick has taken this long
 SAMPLER = Path(__file__).with_name("sampler.py")
 SAMPLER_S = 5
 ALERT_S, ALERT_RETRY_S = 20, 600
+LEFT_S = 600  # that a live test may be without a decision
 WOLF_S = 60  # that running miners go on after Wolf's claim, until it names its cards
 SLICE = "/wangcoin.slice"
 TEST_IDLE = "WANGCOIN_TEST_IDLE_S"
@@ -159,6 +162,15 @@ class Facts:
     wolf_waits_s: float | None = None  # that Wolf has had a claim but no registration
 
 
+def wolf_registered(p: Paths, held: dict[str, list[Hold]]) -> bool:
+    """Whether Wolf has named its cards. Its claim alone does not say which."""
+    return any(
+        hold.kind == "sticky" and hold.target == "wolf" and counts(p, hold)
+        for of_card in held.values()
+        for hold in of_card
+    )
+
+
 def used_reason(minor: int, uuid: str, facts: Facts) -> str | None:
     """Why a card counts as used, or None."""
     held = facts.holds[str(minor)]
@@ -194,6 +206,17 @@ def used_reason(minor: int, uuid: str, facts: Facts) -> str | None:
     if facts.bad_samples >= 2:
         return f"no GPU sample: {facts.sample_why}"
     return None
+
+
+def apart_from_pauses(p: Paths, facts: Facts) -> Facts:
+    """For `wangcoin-status --free`: wangcoin-pause keeps miners off a card, but nobody
+    works on it."""
+    held = {
+        where: [hold for hold in found if not is_pause(hold)]
+        for where, found in facts.holds.items()
+    }
+    free = {n: free or only_paused(p, n) for n, free in facts.lock_free.items()}
+    return replace(facts, holds=held, lock_free=free)
 
 
 @dataclass(frozen=True)
@@ -283,7 +306,7 @@ def lives_elsewhere(pid: int, cgroup: str) -> bool:
         return True
 
 
-def _exists(file) -> bool:
+def may_exist(file) -> bool:
     """Whether there is something, or nobody can tell."""
     try:
         os.lstat(file)
@@ -336,8 +359,13 @@ class Controller:
         self.queued: dict[int, bool] = {}  # whether systemd took the last start
         self.wipe: dict[int, str] = {}  # the driver with which data was left behind
         self.restarts: dict[int, int] = {}
+        self.used: dict[str, str | None] = {}  # UUID -> why, apart from pauses
         self.foreign: set[int] = set()  # their miner, not ours, has yet to be stopped
         self.decided_at = clock()
+        self.left_behind: tuple[float | None, float] = (
+            None,
+            0.0,
+        )  # see _watch_live_test()
         self.stops_fail_since: float | None = None
         self.wolf_waits_since: float | None = None
 
@@ -377,10 +405,12 @@ class Controller:
         now = self.started = self.clock()
         self._account(now)
         self._send_alerts(now)
+        self._check_numbers()  # before the next line reads them anew
         self._poll_sampler(now)
         live = (self.p.state / "live-test").exists()
         idle_s = self._idle_time(live)
         decision = self._decision(now, live)
+        self._watch_live_test(now, live and not decision.valid)
         self.foreign |= self._foreign_permits()
         restart = self.foreign | self._restarts(decision)
 
@@ -389,6 +419,7 @@ class Controller:
         inside = {n: populated(self.p, f"{SLICE}/{miner_unit(n)}") for n in self.cards}
         ended = {n: self._exit_code(n, units, inside[n]) for n in self.cards}
         facts = self._facts(inside)
+        others = apart_from_pauses(self.p, facts)
         stops, starts, found = set(self.foreign), {}, {}
         for minor, card in self.cards.items():
             code, unit = ended[minor], units.get(miner_unit(minor))
@@ -398,10 +429,11 @@ class Controller:
                 self._finish(card, code)
             out = self._out(card, driver)
             used = used_reason(minor, card.uuid, facts)
+            apart = used_reason(minor, card.uuid, others)
             if not driver:
-                used = "no NVIDIA driver is loaded"
+                used = apart = "no NVIDIA driver is loaded"
             if inside[minor] is None:
-                used = "whether a miner runs there cannot be read"
+                used = apart = "whether a miner runs there cannot be read"
             want, test = self._want(card, decision, driver)
             if card.running and code is None:
                 may_start = want == self.runs[minor].permit and minor not in restart
@@ -428,6 +460,7 @@ class Controller:
             if 3 <= card.fails != fails and code in BROKEN:
                 text = f"card {minor} does not mine: {card.fails} failures in a row, "
                 self.alert(f"broken-{minor}", f"{text}the last one: {BROKEN[code]}")
+            self.used[card.uuid] = apart
             found[minor] = (card, seen, bool(out), used, want)
         self._remove_permits()
         self._stop(stops, now)
@@ -447,7 +480,7 @@ class Controller:
             if minor in files and minor not in self.cards:
                 self.cards[minor] = Card(minor, uuid)
         self.cards = dict(sorted(self.cards.items()))
-        self.slots |= gpu_slots(self.p)
+        self.slots |= self._read_slots()
         self.unknown = files - self.cards.keys()
 
     def _foreign_permits(self) -> set[int]:
@@ -532,12 +565,15 @@ class Controller:
         code = int(unit["ExecMainCode"])  # as in waitid(): 1 exited, 2 and 3 killed
         status = int(unit["ExecMainStatus"])
         invocation, before = unit["InvocationID"], self.runs[minor].before
-        if code and invocation not in ("", before):
+        ran = code and invocation not in ("", before)
+        # The sandbox shows the permit: without it systemd cannot set it up, and says 226.
+        if not ran or (code, status) == (1, 226):
+            if not (self.permits / str(minor)).exists():
+                return 77
+        if ran:
             if code == 1:
                 return status
             return 128 + status if unit["Result"] == "oom-kill" else -status
-        if not (self.permits / str(minor)).exists():
-            return 77
         # systemd forgets a unit that ended with 0, and one that never ran. If that is
         # because something it needs failed, that is still there as `failed`.
         needs = (self._net_unit(minor), f"@{minor}.socket")
@@ -594,7 +630,7 @@ class Controller:
             },
             holds=held,
             claims=claims,
-            paused=_exists(self.host["pause"]),
+            paused=may_exist(self.host["pause"]),
             dpkg=dpkg_busy(self.p),
             sample=self.sample,
             bad_samples=self.bad_samples,
@@ -606,12 +642,7 @@ class Controller:
     def _wolf_waits(self, claims: list[str], held: dict) -> float | None:
         """Wolf writes its claim some seconds before the registration that names its
         cards, and does no GPU work in between."""
-        named = any(
-            hold.kind == "sticky" and hold.target == "wolf" and counts(self.p, hold)
-            for of_card in held.values()
-            for hold in of_card
-        )
-        if named or "wolf" not in claims:
+        if "wolf" not in claims or wolf_registered(self.p, held):
             self.wolf_waits_since = None
             return None
         if self.wolf_waits_since is None:
@@ -678,10 +709,26 @@ class Controller:
         if self.unknown:
             self._find_cards()
 
+    def _read_slots(self) -> dict[str, int]:
+        slots = gpu_slots(self.p)
+        if any(self.slots.get(slot, minor) != minor for slot, minor in slots.items()):
+            raise RuntimeError("the driver has given a card another number")
+        return slots
+
+    def _check_numbers(self) -> None:
+        """A driver that is loaded again can number the GPUs in another order. Then each
+        card would be judged by what runs on another one. It may not know the UUIDs yet,
+        but it knows the slots."""
+        self._read_slots()
+        for uuid, minor in gpu_minors(self.p).items():
+            for card in self.cards.values():
+                if (card.uuid == uuid) != (card.minor == minor):
+                    raise RuntimeError("the driver has given a card another number")
+
     def _out(self, card: Card, driver: str) -> str | None:
         """Why a card is taken out until a person, or a new driver, brings it back."""
         mark = self.state / "gpu-error" / str(card.minor)
-        if _exists(mark):
+        if may_exist(mark):
             return f"GPU error: {_text(mark).strip()}"
         if self._memory(card, driver) == "failed":
             return "its memory test failed: data of other programs stays readable"
@@ -717,7 +764,7 @@ class Controller:
             minor = self.slots.get(slot)
             mark = self.state / "gpu-error" / str(minor)
             ours = minor in self.cards or minor in self.unknown
-            if int(number) in XID_OF_PROGRAMS or not ours or _exists(mark):
+            if int(number) in XID_OF_PROGRAMS or not ours or may_exist(mark):
                 continue
             _write(mark, f"Xid {number}\n")
             self.alert(
@@ -752,6 +799,22 @@ class Controller:
             if len(self.queue) < 10:  # they come again; the rest is for our own
                 self.alert(key, text)
         return decision
+
+    def _watch_live_test(self, now: float, idle: bool) -> None:
+        """`idle`: there is one, but its decision has ended. The market job stays off
+        because of it, and nothing else would say that mining stands still."""
+        begun = None
+        if idle:
+            with contextlib.suppress(FileNotFoundError):  # it is undone at this moment
+                begun = (self.p.state / "live-test").stat().st_mtime
+        if begun != self.left_behind[0]:
+            self.left_behind = (begun, now)
+        elif begun is not None and now - self.left_behind[1] >= LEFT_S:
+            self.alert(
+                f"live-test-{begun:.0f}",
+                "a live test was left behind, and nothing is mined until it is undone: "
+                "the next run of live.py does that first",
+            )
 
     def _restarts(self, decision: Decision) -> set[int]:
         """The cards whose number has grown since the last decision."""
@@ -847,9 +910,13 @@ class Controller:
         for minor, test in self.tests.items():
             cards.setdefault(minor, {})["test"] = test
         self._end_hour()  # just before the file that says which hour goes on
+        # For `wangcoin-status --free`. After one failed sample a miner may go on, but
+        # nobody can tell that a card is free.
+        doubt = f"no GPU sample: {self.sample_why}" if self.bad_samples else None
         content = {
             "time": self.wall(),
             "cards": {str(minor): card for minor, card in cards.items()},
+            "used": {uuid: used or doubt for uuid, used in self.used.items()},
             "hour": self.hour,
             "journal": self.journal,
         }

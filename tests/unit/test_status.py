@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import shutil
@@ -837,6 +838,7 @@ class Switch:
         self.enabled.parent.mkdir(parents=True)
         self.cgroup.mkdir(parents=True)
         (self.cgroup / "cgroup.controllers").touch()
+        (self.root / "opt").mkdir()
         (root / "sudo").write_text(SUDO)
         (root / "sudo").chmod(0o755)
 
@@ -849,7 +851,7 @@ class Switch:
 
     def run(self, name: str, systemctl=":", no_files="") -> tuple[int, str, list[str]]:
         text = (SRC / "bin" / name).read_text()
-        for path in ("/var/lib/", "/sys/fs/"):
+        for path in ("/var/lib/", "/sys/fs/", "/opt"):
             text = text.replace(path, f"{self.root}{path}")
         (self.root / name).write_text(text)
         own = {"LOG": str(self.log), "SYSTEMCTL": systemctl, "NO_FILES": no_files}
@@ -861,7 +863,8 @@ class Switch:
             env=own | {"PATH": path},
             cwd=self.root,
         )
-        log = self.log.read_text().replace(str(self.root), "").splitlines()
+        log = self.log.read_text() if self.log.exists() else ""
+        log = log.replace(str(self.root), "").splitlines()
         return done.returncode, done.stdout + done.stderr, log
 
 
@@ -935,6 +938,23 @@ def test_start(switch):
         "systemctl enable --now wangcoin.service wangcoin-market.timer",
     ]
     assert text.startswith("mining is switched on")
+
+
+def test_start_beside_the_installer(switch):
+    folder = os.open(switch.root / "opt", os.O_RDONLY)
+    fcntl.flock(folder, fcntl.LOCK_EX)
+    status, text, log = switch.run("wangcoin-start")
+    os.close(folder)
+    assert (status, log) == (1, []) and "install.py is running" in text
+    assert not switch.enabled.exists()
+
+
+@pytest.mark.parametrize("left", ["untried", "updating"])
+def test_start_of_an_unfinished_installation(switch, left):
+    switch.enabled.with_name(left).touch()
+    status, text, log = switch.run("wangcoin-start")
+    assert (status, log) == (1, []) and "not finished" in text
+    assert not switch.enabled.exists()
 
 
 def test_start_that_fails(switch):

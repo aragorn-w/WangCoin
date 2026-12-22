@@ -1,6 +1,19 @@
 #!/bin/sh
 # Switches mining on, now and after every reboot, until wangcoin-stop.
 set -e
+exec 9</opt # what install.py locks while it is at work
+if ! flock -n 9; then
+    echo "install.py is running: try again when it has ended" >&2
+    exit 1
+fi
+if [ -e /var/lib/wangcoin/untried ]; then
+    echo "the installation is not finished: run install.py install once more" >&2
+    exit 1
+fi
+if [ -e /var/lib/wangcoin/updating ]; then
+    echo "an update is not finished: run install.py update once more" >&2
+    exit 1
+fi
 sudo touch /var/lib/wangcoin/enabled
 sudo systemctl enable --now wangcoin.service wangcoin-market.timer
 echo "mining is switched on: a card is mined on once it has been unused for ten minutes"

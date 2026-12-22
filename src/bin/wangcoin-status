@@ -1,0 +1,12 @@
+#!/usr/bin/python3 -I
+import sys
+from pathlib import Path
+
+# With sudo it would leave files among the installed ones.
+sys.dont_write_bytecode = True
+home = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(home / "lib"), str(home)]  # installed, and in the repository
+
+from wangcoin.status import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

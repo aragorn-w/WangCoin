@@ -1,0 +1,24 @@
+#!/bin/sh
+# Switches mining off, now and after every reboot, until wangcoin-start. Exit status 1 if
+# that did not work. What systemd says is not enough: a miner's cgroup has to be empty.
+sudo rm -f /var/lib/wangcoin/enabled
+sudo systemctl stop wangcoin.service 'wangcoin-miner@*.service'
+stopped=$?
+
+if [ -e /var/lib/wangcoin/enabled ]; then
+    echo "mining is still switched on: it begins again at the next boot" >&2
+    exit 1
+fi
+miners=/sys/fs/cgroup/wangcoin.slice
+if ! grep -qsx "populated 0" "$miners/cgroup.events" &&
+    { [ -e "$miners" ] || [ ! -r /sys/fs/cgroup/cgroup.controllers ]; }; then
+    echo "mining is switched off, but a miner has not ended, or nobody can tell:" \
+        "systemctl status wangcoin.slice" >&2
+    exit 1
+fi
+if [ "$stopped" != 0 ]; then
+    echo "mining is switched off and no miner runs, but systemctl could not stop" \
+        "everything" >&2
+    exit 1
+fi
+echo "mining is switched off, and every miner has ended"

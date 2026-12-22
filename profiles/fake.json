@@ -1,0 +1,7 @@
+{
+  "name": "fake",
+  "coin": null,
+  "miner": null,
+  "argv": ["/opt/wangcoin/bin/gputest", "mine", "--children", "3"],
+  "endpoints": {"fake": "one.one.one.one:443"}
+}

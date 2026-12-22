@@ -1,0 +1,47 @@
+{
+  "name": "pearl-lucky-bzminer",
+  "coin": "pearl",
+  "pool": "luckypool",
+  "runs_after_fork": false,
+  "miner": {
+    "dir": "bzminer-101.00",
+    "url": "https://github.com/bzminer/bzminer/releases/download/v101.00/bzminer_v101.00_linux.tar.gz",
+    "archive": "bzminer_v101.00_linux.tar.gz",
+    "sha256": "e276443274c02b718d5b9a81ed1fd4b046f15c41c9b2a70cedc6052772ec472a",
+    "argv": [
+      "/opt/wangcoin/miners/bzminer-101.00/bzminer_v101.00_linux/bzminer",
+      "--algo", "pearl",
+      "--pool", "stratum+ssl://pearl-us-west.luckypool.io:3360",
+      "--wallet", "@ADDRESS@",
+      "--worker", "@WORKER@",
+      "--pass", "x",
+      "--pearl-mode", "x8",
+      "--cpu", "0",
+      "--config", "/tmp/bzminer.txt",
+      "--logfile", "/dev/null",
+      "--output", "log",
+      "--no-color",
+      "--log-table-interval", "300000",
+      "--auto-update", "off",
+      "--plugin-update", "off",
+      "--earnings-interval", "0",
+      "--set", "http_enabled=false",
+      "--disable_udp",
+      "--cpu-metrics", "0",
+      "--oc-saved", "0",
+      "--oc-card-defaults", "0",
+      "--no-watchdog",
+      "--stall-guard", "off"
+    ]
+  },
+  "endpoints": {"luckypool": "pearl-us-west.luckypool.io:3360"},
+  "address_prefix": "prl",
+  "exchange": {
+    "asset": "PEARL",
+    "network": "Pearl",
+    "pair": "PEARLUSD",
+    "status": "Pearl (PEARL)",
+    "second": "PEARL-USD",
+    "sell_fee": 0.008
+  }
+}

@@ -572,6 +572,10 @@ class Installer:
         with contextlib.suppress(FileNotFoundError):
             for place in sorted(os.listdir(paths.state / "holds")):
                 for hold in cards.holds(paths, place):
+                    # Under its other name gpu-yield can no longer release one. We have
+                    # all locks and have seen no claim and no open GPU.
+                    if hold.kind == "sticky" and paths is self.kept_paths:
+                        continue
                     if cards.counts(paths, hold):
                         what = f"card {place} is" if place.isdigit() else f"{place}:"
                         by = hold.label or f"an unreadable entry, {hold.path.name}"
@@ -656,6 +660,7 @@ class Installer:
     def uninstall(self) -> None:
         with self.only_one():
             if not self.ours() and not os.path.lexists(self.state):
+                self.remove_empty_kept()
                 raise Refused("not installed")
             try:
                 self.refuse_packages()
@@ -714,10 +719,12 @@ class Installer:
                 if mode == 0o640
             ]
             for path, owner, group in whose:
-                with contextlib.suppress(FileNotFoundError):
+                with contextlib.suppress(FileNotFoundError, NotADirectoryError):
                     if not belongs(path, owner, group):
                         found.append((f"not {group or owner}'s", path))
         found += [("not in the repository", path) for path in self.strays()]
+        if os.path.lexists(self.staging):
+            found.append(("left by a run that was killed", self.staging))
         if self.untried.exists():
             found.append(("unfinished, run install again", self.untried))
         if self.updating.exists():
@@ -1011,9 +1018,15 @@ class Installer:
         if self.real:
             must("/usr/bin/systemctl", "daemon-reload")
         for path in self.ours():  # last, so that a failed reload can be repeated
-            remove(path)
+            if path != self.etc:
+                remove(path)
+        self.remove_empty_kept()
+        remove(self.etc)  # a next `uninstall` may have to read it
+
+    def remove_empty_kept(self) -> None:
         marks = self.kept / MARKS  # no record by itself
-        if all(path.is_dir() or path == marks for path in self.kept.rglob("*")):
+        no_records = (marks, temporary(marks))
+        if all(path.is_dir() or path in no_records for path in self.kept.rglob("*")):
             remove(self.kept)
 
 

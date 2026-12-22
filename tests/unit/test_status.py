@@ -637,7 +637,6 @@ def test_not_installed(files, capsys):
     for argv in (
         [],
         ["--json"],
-        ["--free"],
         ["--release", "2"],
         ["--clear-error", "2"],
     ):
@@ -861,13 +860,15 @@ class Free:
         # the locks as the kernel lists them: nothing here takes one to look
         self.p = files.host.changed(locks=Path("/proc/locks"))
         self.settings = files.host.root / "host.json"
-        settings = {name: str(files.host.root / name) for name in ("claims", "pause")}
-        self.settings.write_text(json.dumps(settings))
+        self.settings.write_text(
+            json.dumps({"claims": str(files.host.root / "claims")})
+        )
         self.controller()
         self.sampler()
         sampler = files.host.root / "sampler.py"
         sampler.write_text(SAMPLER)
         monkeypatch.setattr(status, "SAMPLER", sampler)
+        monkeypatch.setattr(status, "RETRY_S", 0.3)
         monkeypatch.setattr(time, "time", lambda: NOW)
 
     def controller(self, age=2, known=range(4), **used) -> None:
@@ -896,7 +897,7 @@ class Free:
         return self.host.cgroup(f"/wangcoin.slice/{miner_unit(minor)}", populated)
 
     def ask(self, *words) -> tuple[int, list[str], list[str]]:
-        argv = ["--free", *words]
+        argv = ["--free", *words] if words else ["--list-free"]
         code = status.main(argv, self.p, self.files.profiles, self.settings)
         out, err = self.capsys.readouterr()
         return code, out.splitlines(), err.splitlines()
@@ -946,9 +947,9 @@ def test_free_beside_miners(ask):
 
 
 def test_free_none(both):
-    (both.host.root / "pause").touch()
+    both.host.hold("maintenance", "sticky", "x")
     assert both.ask() == (1, [], [])
-    assert "announced" in both.why(1)
+    assert "maintenance" in both.why(1)
 
 
 def test_free_all_that_are_named(ask):
@@ -984,7 +985,7 @@ def test_free_a_card_that_is_not_there(both):
     assert (code, out) == (1, []) and err == [
         f"{missing}: the driver lists no such card"
     ]
-    (both.host.root / "pause").touch()
+    both.host.hold(1, "sticky", "wolf")
     code, out, err = both.ask(missing, CARD[1])
     assert (code, out, len(err)) == (1, [], 2)
 
@@ -1021,18 +1022,34 @@ def test_free_not_while_a_job_holds_the_lock(both):
 
 def test_free_during_a_pause(both, monkeypatch):
     """It keeps miners away, and nobody else."""
-    pause = "/user.slice/app.slice/wangcoin-pause-a.service"
+    pause = "/user.slice/app.slice/wangcoin-pause-a.17.service"
     both.host.cgroup(pause, True)
     for card in (1, 2):
         both.host.hold(card, target=pause)
     with both.host.locked(both.p.state / "cards/1", shared=True):
         assert both.cards() == [0, 2, 3]
-        monkeypatch.setattr(status, "only_paused", lambda p, minor: minor == 1)
+        monkeypatch.setattr(status, "nobodys_lock", lambda p, minor, own: minor == 1)
         assert both.cards() == [0, 1, 2, 3]
         both.host.cgroup("/system.slice/x.scope", True)
         both.host.hold(1)
         assert both.cards() == [0, 2, 3]
         assert both.why(1) == "job in x.scope"
+
+
+def test_free_for_the_job_that_asks(both, monkeypatch):
+    """What it has reserved for itself does not keep it away."""
+    own, other = (f"/user.slice/gpu-yield-{n}-ab.scope" for n in (1, 2))
+    monkeypatch.setattr(status, "own_job", lambda p: own)
+    for scope in (own, other):
+        both.host.cgroup(scope, True)
+    both.host.hold(1, target=own)
+    both.host.hold(2, target=other)
+    lock = both.p.state / "cards/1"
+    monkeypatch.setattr(
+        status, "nobodys_lock", lambda p, minor, mine: (minor, mine) == (1, own)
+    )
+    with both.host.locked(lock, shared=True):
+        assert both.cards() == [0, 1, 3]
 
 
 def test_free_not_with_a_miner_that_nobody_can_judge(both):
@@ -1094,6 +1111,59 @@ def test_free_not_what_the_controller_does_not_know(ask):
     assert ask.why(3) == "the controller does not know it yet"
     ask.files.controller()  # it says nothing about any card
     assert ask.cards() == []
+
+
+def test_free_while_somebody_else_asks(ask, monkeypatch):
+    """Both need the lock of the sampler, which maintenance holds shared."""
+    ask.ended()
+    ask.sampler(why="maintenance", status=3)
+    real, asked = status._sample, []
+
+    def sample(p):
+        asked.append(p)
+        if len(asked) % 3 == 0:
+            ask.sampler()
+        found = real(p)
+        ask.sampler(why="maintenance", status=3)
+        return found
+
+    monkeypatch.setattr(status, "RETRY_S", 5)
+    monkeypatch.setattr(status, "_sample", sample)
+    assert ask.ask() == (0, CARD, []) and len(asked) == 3
+    with ask.host.locked(ask.p.state / "sampler", shared=True):
+        assert ask.why(0) == "maintenance holds the sampler" and len(asked) == 4
+
+
+def test_free_after_an_uninstallation_that_did_not_finish(ask):
+    """GPU jobs run then, and look for a card."""
+    ask.ended()
+    kept = ask.p.state.with_name(f"{ask.p.state.name}.kept")
+    ask.p.state.rename(kept)
+    ask.sampler(pids=[4711])
+    assert ask.ask() == (0, [CARD[0], CARD[1], CARD[3]], [])
+    assert ask.ask(CARD[1]) == (0, [], []) and ask.ask(CARD[2])[0] == 1
+    ask.miner(0, False)  # as long as nobody has shown that there are no miners
+    assert ask.ask(CARD[1])[0] == 1
+    shutil.rmtree(ask.p.cgroup / "wangcoin.slice")
+    shutil.rmtree(kept / "cards")
+    assert ask.ask(CARD[1]) == (69, [], ["wangcoin is not installed"])
+    assert ask.ask()[0] == 69
+
+
+@pytest.mark.parametrize("space", ["pid", "cgroup"])
+def test_free_not_where_it_cannot_see_the_host(both, monkeypatch, space):
+    monkeypatch.setitem(status.HOST, space, 1)
+    code, out, (line,) = both.ask(CARD[1])
+    assert (code, out) == (1, []) and "in a container" in line
+    shutil.rmtree(both.p.state)  # nor whether it is installed
+    assert both.ask(CARD[1])[0] == 1
+
+
+def test_free_needs_a_card(ask, capsys):
+    """`--free $CARD` with a variable that is not set."""
+    with pytest.raises(SystemExit) as end:
+        status.main(["--free"], ask.p, ask.files.profiles, ask.settings)
+    assert end.value.code == 64
 
 
 @pytest.mark.parametrize("age", [21, -21, None])
@@ -1205,9 +1275,8 @@ def test_free_takes_no_lock(both, monkeypatch):
 
 @pytest.mark.parametrize(
     "content",
-    [None, b"{", b"\xff", b"{}", b"[]", b"1", b'{"claims": 1, "pause": "/x"}']
-    + [b'{"claims": "/x", "pause": "x"}', b'{"claims": "/x\\u0000", "pause": "/x"}']
-    + [b'{"claims": "/x\\ud800", "pause": "/x"}'],
+    [None, b"{", b"\xff", b"{}", b"[]", b"1", b'{"claims": 1}', b'{"claims": "x"}']
+    + [b'{"claims": "/x\\u0000"}', b'{"claims": "/x\\ud800"}'],
 )
 def test_free_when_something_cannot_be_read(both, content):
     both.settings.unlink()
@@ -1222,7 +1291,11 @@ def test_free_is_explained(files, capsys):
     with pytest.raises(SystemExit):
         main(files, "--help")
     text = " ".join(capsys.readouterr().out.split())
-    assert "--free [UUID ...]" in text and "apart from miners" in text
+    assert (
+        "--free UUID [UUID ...]" in text
+        and "--list-free" in text
+        and "apart from miners" in text
+    )
 
 
 # wangcoin-start and wangcoin-stop
@@ -1231,7 +1304,7 @@ SUDO = """\
 #!/bin/sh
 echo "$*" >>"$LOG"
 case $1 in
-rm | touch) [ -z "$NO_FILES" ] && "$@" ;;
+rm | touch | test) [ -z "$NO_FILES" ] && "$@" ;;
 systemctl) sh -c "$SYSTEMCTL" ;;
 esac
 """
@@ -1248,6 +1321,9 @@ class Switch:
         self.cgroup.mkdir(parents=True)
         (self.cgroup / "cgroup.controllers").touch()
         (self.root / "opt").mkdir()
+        self.rule = self.root / "etc/polkit-1/rules.d/49-wangcoin.rules"
+        self.rule.parent.mkdir(parents=True)
+        self.rule.touch()
         (root / "sudo").write_text(SUDO)
         (root / "sudo").chmod(0o755)
 
@@ -1260,7 +1336,7 @@ class Switch:
 
     def run(self, name: str, systemctl=":", no_files="") -> tuple[int, str, list[str]]:
         text = (SRC / "bin" / name).read_text()
-        for path in ("/var/lib/", "/sys/fs/", "/opt"):
+        for path in ("/var/lib/", "/sys/fs/", "/opt", "/etc/polkit-1/"):
             text = text.replace(path, f"{self.root}{path}")
         (self.root / name).write_text(text)
         own = {"LOG": str(self.log), "SYSTEMCTL": systemctl, "NO_FILES": no_files}
@@ -1343,6 +1419,7 @@ def test_start(switch):
     status, text, log = switch.run("wangcoin-start")
     assert status == 0 and switch.enabled.exists()
     assert log == [
+        "test -e /etc/polkit-1/rules.d/49-wangcoin.rules",
         "touch /var/lib/wangcoin/enabled",
         "systemctl enable --now wangcoin.service wangcoin-market.timer",
     ]
@@ -1366,13 +1443,20 @@ def test_start_of_an_unfinished_installation(switch, left):
     assert not switch.enabled.exists()
 
 
+def test_start_without_leave_to_start_miners(switch):
+    switch.rule.unlink()
+    status, text, log = switch.run("wangcoin-start")
+    assert status == 1 and "49-wangcoin.rules is missing" in text and len(log) == 1
+    assert not switch.enabled.exists()
+
+
 def test_start_that_fails(switch):
     status, text, log = switch.run("wangcoin-start", systemctl="exit 1")
-    assert status != 0 and "switched on" not in text and len(log) == 2
+    assert status != 0 and "switched on" not in text and len(log) == 3
     switch.enabled.unlink()
     shutil.rmtree(switch.enabled.parent)  # not installed
     status, text, log = switch.run("wangcoin-start")
-    assert status != 0 and "switched on" not in text and len(log) == 3
+    assert status != 0 and "switched on" not in text and len(log) == 5
 
 
 def test_commands_can_be_run():

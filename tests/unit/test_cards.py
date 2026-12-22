@@ -147,23 +147,25 @@ def test_malformed_hold_counts(host, text):
     assert only_hold_counts(host)
 
 
-PAUSED = "/user.slice/app.slice/wangcoin-pause-my-own.service"
+PAUSED = "/user.slice/app.slice/wangcoin-pause-my-own.17.service"
 
 
 @pytest.mark.parametrize(
     "kind,target,pause",
     [
         ("cgroup", PAUSED, True),
-        ("cgroup", "/wangcoin-pause-a.service", True),
+        ("cgroup", "/wangcoin-pause-a.1.service", True),
         ("cgroup", f"{PAUSED}/x.scope", False),
-        ("cgroup", "/system.slice/my-wangcoin-pause-a.service", False),
+        ("cgroup", "/system.slice/my-wangcoin-pause-a.1.service", False),
         ("sticky", "wangcoin-pause-a.service", False),
         ("cgroup", SCOPE, False),
     ],
 )
-def test_is_pause(host, kind, target, pause):
+def test_a_pause_is_nobodys_work(host, kind, target, pause):
     host.hold(0, kind, target)
-    assert [cards.is_pause(hold) for hold in cards.holds(host.paths, "0")] == [pause]
+    assert [cards.is_nobodys(hold, None) for hold in cards.holds(host.paths, "0")] == [
+        pause
+    ]
 
 
 @pytest.mark.parametrize(
@@ -171,7 +173,7 @@ def test_is_pause(host, kind, target, pause):
     [
         ([], False),
         ([("READ", PAUSED)], True),
-        ([("READ", PAUSED), ("READ", "/wangcoin-pause-b.service")], True),
+        ([("READ", PAUSED), ("READ", "/wangcoin-pause-b.2.service")], True),
         ([("READ", PAUSED), ("READ", SCOPE)], False),
         ([("WRITE", PAUSED)], False),
         ([("READ", f"{PAUSED} ")], False),
@@ -179,7 +181,7 @@ def test_is_pause(host, kind, target, pause):
         ([("READ", None)], False),  # its holder has gone, or another system has it
     ],
 )
-def test_only_paused(host, held, paused):
+def test_nobodys_lock(host, held, paused):
     proc = host.root / "proc-of-the-test"
     proc.mkdir()
     at = (host.paths.state / "cards/2").stat()
@@ -191,30 +193,72 @@ def test_only_paused(host, held, paused):
             (proc / str(pid)).mkdir()
             (proc / f"{pid}/cgroup").write_bytes(f"0::{cgroup}\n".encode())
     (proc / "locks").write_text("\n".join(lines) + "\n")
-    assert cards.only_paused(host.changed(locks=proc / "locks"), 2) is paused
+    assert cards.nobodys_lock(host.changed(locks=proc / "locks"), 2, None) is paused
 
 
-def test_only_paused_beside_a_process_with_an_odd_name(host):
+OWN = "/user.slice/gpu-yield-81-ab12.scope"
+
+
+@pytest.mark.parametrize(
+    "cgroup, ours",
+    [
+        (OWN, True),
+        (f"{OWN}/deeper", True),
+        (f"{OWN}x", False),
+        ("/user.slice/gpu-yield-82-cd34.scope", False),
+        ("/user.slice/session-3.scope", False),
+    ],
+)
+def test_the_job_that_asks(host, cgroup, ours):
+    """Its own registration and its own lock."""
+    proc = host.root / "proc-of-the-test"
+    (proc / "self").mkdir(parents=True)
+    (proc / "100").mkdir()
+    (proc / "self/cgroup").write_text(f"0::{OWN}/some/child\n")
+    (proc / "100/cgroup").write_text(f"0::{cgroup}\n")
+    at = (host.paths.state / "cards/2").stat()
+    place = f"{os.major(at.st_dev):02x}:{os.minor(at.st_dev):02x}:{at.st_ino}"
+    (proc / "locks").write_text(f"1: FLOCK  ADVISORY  READ 100 {place} 0 EOF\n")
+    p = host.changed(locks=proc / "locks")
+    assert cards.own_job(p) == OWN
+    assert cards.nobodys_lock(p, 2, OWN) is ours
+    assert not cards.nobodys_lock(p, 2, None)
+    host.hold(0, target=cgroup)
+    (hold,) = cards.holds(p, "0")
+    assert cards.is_nobodys(hold, OWN) is (cgroup == OWN)
+
+
+def test_who_asks_is_no_gpu_job(host):
+    proc = host.root / "proc-of-the-test"
+    (proc / "self").mkdir(parents=True)
+    p = host.changed(locks=proc / "locks")
+    assert cards.own_job(p) is None
+    for cgroup in (b"0::/user.slice/session-3.scope\n", b"0::/\xff.scope\n", b""):
+        (proc / "self/cgroup").write_bytes(cgroup)
+        assert cards.own_job(p) is None
+
+
+def test_nobodys_lock_beside_a_process_with_an_odd_name(host):
     proc = host.root / "proc-of-the-test"
     (proc / "100").mkdir(parents=True)
     (proc / "100/cgroup").write_bytes(b"0::/\xff.service\n")
     at = (host.paths.state / "cards/2").stat()
     place = f"{os.major(at.st_dev):02x}:{os.minor(at.st_dev):02x}:{at.st_ino}"
     (proc / "locks").write_text(f"1: FLOCK  ADVISORY  READ 100 {place} 0 EOF\n")
-    assert not cards.only_paused(host.changed(locks=proc / "locks"), 2)
+    assert not cards.nobodys_lock(host.changed(locks=proc / "locks"), 2, None)
 
 
-def test_only_paused_when_nobody_can_tell(host):
-    assert not cards.only_paused(host.changed(locks=host.root / "none"), 2)
+def test_nobodys_lock_when_nobody_can_tell(host):
+    assert not cards.nobodys_lock(host.changed(locks=host.root / "none"), 2, None)
     (host.paths.state / "cards/2").unlink()
-    assert not cards.only_paused(host.paths, 2)
+    assert not cards.nobodys_lock(host.paths, 2, None)
 
 
-def test_only_paused_with_a_real_lock(host):
+def test_nobodys_lock_with_a_real_lock(host):
     p = host.changed(locks=Path("/proc/locks"))
-    assert not cards.only_paused(p, 2)
+    assert not cards.nobodys_lock(p, 2, None)
     with host.locked(p.state / "cards/2", shared=True):  # by this test: no pause
-        assert not cards.only_paused(p, 2)
+        assert not cards.nobodys_lock(p, 2, None)
 
 
 @pytest.mark.parametrize("data", [b"", b"\0" * 60, b"\xff\n"])

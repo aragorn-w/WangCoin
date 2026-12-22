@@ -6,9 +6,11 @@ made it has ended.
 
 import argparse
 import contextlib
+import dataclasses
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -25,18 +27,18 @@ from wangcoin.cards import (
     dpkg_busy,
     gpu_minors,
     holds,
-    is_pause,
+    is_nobodys,
     live_claims,
     lock_is_free,
     miner_unit,
-    only_paused,
+    nobodys_lock,
+    own_job,
     populated,
 )
 from wangcoin.controller import (
     SAMPLER,
     SAMPLER_S,
     Facts,
-    may_exist,
     run,
     used_reason,
     wolf_registered,
@@ -45,6 +47,8 @@ from wangcoin.market import booked, work
 
 DAY = 86400
 ZEROS = "GPU-" + "-".join("0" * length for length in (8, 4, 4, 4, 12))
+HOST = {"pid": 0xEFFFFFFC, "cgroup": 0xEFFFFFFB}  # its namespaces: proc_ns.h
+RETRY_S = 5  # that --free waits for the samples of others
 FRESH_S = 20  # the controller writes its status every 3 s, and after 13 s at worst
 WORDS = {  # as in the controller's reasons
     "cgroup": "job in {}",
@@ -334,21 +338,31 @@ def _kept(expires: float | None, now: float) -> str:
 # --- free cards
 
 
-def users(p: Paths, host: dict, now: float) -> dict[str, tuple[int, str | None]]:
+def users(p: Paths, claims: Path, now: float) -> dict[str, tuple[int, str | None]]:
     """Every card's UUID -> its number, and who uses it apart from our own miner.
 
     By the controller's rules. What other processes do on a card it says itself; the rest
-    is looked up here as well, so that a job counts from the moment it has registered.
-    Takes no lock of a card: a miner or the controller could meet it."""
+    is looked up here, so that a job counts from the moment it has registered. The job
+    that asks does not count, nor does a pause or the announcement of whisper-job's pause
+    file: they keep others away, but use no card. Takes no lock of a card: a miner or the
+    controller could meet it."""
+    own = own_job(p)
     present = (p.run / "permit").exists()  # as in read()
     status = _load(p.state / "state/status.json") if present else {}
     runs = present and abs(now - status.get("time", math.inf)) <= FRESH_S
     sample, why = None, "the controller does not answer"
     if not present:  # it would take another sampler for maintenance and stop all miners
         sample, why = _sample(p)
+        end = time.monotonic() + RETRY_S
+        # Maintenance holds it shared. Else somebody has asked at the same moment.
+        while why == "maintenance" and time.monotonic() < end:
+            if "READ" in _locks(p)[_place(p.state / "sampler")]:
+                break
+            time.sleep(random.uniform(0.05, 0.3))
+            sample, why = _sample(p)
     cards = gpu_minors(p)  # after the sample: before it the driver may not know them
     held = {
-        where: [x for x in holds(p, where) if counts(p, x) and not is_pause(x)]
+        where: [x for x in holds(p, where) if counts(p, x) and not is_nobodys(x, own)]
         for where in (*map(str, cards.values()), "maintenance")
     }
     # After the registrations: gpu-yield takes all of its locks before it writes one.
@@ -356,13 +370,13 @@ def users(p: Paths, host: dict, now: float) -> dict[str, tuple[int, str | None]]
     bad = not runs and not sample
     if "READ" in locks[_place(p.state / "sampler")]:
         bad, why = True, "maintenance"
-    claims = live_claims(Path(host["claims"]), p.boot_id)
-    wolf_waits = "wolf" in claims and not wolf_registered(p, held)
+    live = live_claims(claims, p.boot_id)
+    wolf_waits = "wolf" in live and not wolf_registered(p, held)
     facts = Facts(
         lock_free={},
         holds=held,
-        claims=claims,
-        paused=may_exist(host["pause"]),
+        claims=live,
+        paused=False,
         dpkg=dpkg_busy(p) or dpkg_busy(p),  # twice as well
         sample=sample or {"gpus": {uuid: {"pids": []} for uuid in cards}},
         bad_samples=2 if bad else 0,
@@ -380,7 +394,7 @@ def users(p: Paths, host: dict, now: float) -> dict[str, tuple[int, str | None]]
         if mined is None or mined and not runs:
             return "its miner has not ended, or nobody can tell"
         free = kinds <= ({"WRITE"} if mined else set())
-        facts.lock_free[minor] = free or only_paused(p, minor)
+        facts.lock_free[minor] = free or nobodys_lock(p, minor, own)
         reason = used_reason(minor, uuid, facts)
         if reason or not runs:
             return reason
@@ -430,15 +444,23 @@ def _begins_a_uuid(name: str) -> bool:
 
 
 def free(p: Paths, host: Path, names: list[str]) -> int:
+    if any(os.stat(f"/proc/self/ns/{x}").st_ino != HOST[x] for x in HOST):
+        raise OSError("in a container it cannot see who has a card")
+    if not os.path.lexists(p.state) and populated(p, "/wangcoin.slice") is False:
+        # GPU jobs run, and there are no miners. The files have this name after an
+        # uninstallation that has yet to finish.
+        p = dataclasses.replace(p, state=p.state.with_name(f"{p.state.name}.kept"))
+        if not (p.state / "cards").is_dir():
+            print("wangcoin is not installed", file=sys.stderr)
+            return 69
     try:
-        settings = json.loads(host.read_text())
-        for name in ("claims", "pause"):
-            path = os.fsencode(settings[name])
-            if not path.startswith(b"/") or b"\0" in path:
-                raise ValueError(f"{name} is not a full path")
+        claims = json.loads(host.read_text())["claims"]
+        path = os.fsencode(claims)
+        if not path.startswith(b"/") or b"\0" in path:
+            raise ValueError("claims is not a full path")
     except (LookupError, TypeError, ValueError) as error:
         raise OSError(f"{host}: {type(error).__name__}: {error}") from None
-    found = users(p, settings, time.time())
+    found = users(p, Path(claims), time.time())
     if not names:
         unused = [uuid for uuid, (_, reason) in found.items() if reason is None]
         print("".join(f"{uuid}\n" for uuid in unused), end="")
@@ -541,16 +563,22 @@ def main(
     options.add_argument(
         "--free",
         action="extend",
-        nargs="*",
+        nargs="+",
         metavar="UUID",
-        help="which cards are free apart from miners, for scripts that wait for an empty "
-        "card before they start a job. Start the job with gpu-job: a miner leaves the "
-        "card as soon as that asks for it. Without a UUID this prints the UUIDs of the "
-        "free cards and ends with status 0 if there is one, else with 1. With UUIDs, or "
-        "beginnings that fit one card, it prints nothing and ends with 0 if all of them "
-        "are free, else with 1 and the reasons on standard error; with 64 if it was "
-        "called wrongly. A card is not free if there is any doubt. A process that was "
-        "started without gpu-job can take half a minute to be seen",
+        help="whether these cards are free apart from miners, for scripts that want a "
+        "card for themselves. Start the job with gpu-job then: a miner leaves the card as "
+        "soon as that asks for it, but it keeps no other job away. The beginning of a "
+        "UUID will do if it fits one card. Ends with 0 if all of them are free, else with "
+        "1 and the reasons on standard error; with 64 if it was called wrongly; with 69 "
+        "if wangcoin is not installed: then there are no miners, and nvidia-smi tells. A "
+        "card is not free if there is any doubt. What the GPU job that asks has reserved "
+        "does not count, but its processes on the card do. A process that was started without gpu-job can take half a minute to be seen",
+    )
+    options.add_argument(
+        "--list-free",
+        action="store_true",
+        help="print the UUIDs of all cards that are free in this sense. Ends with 0 if "
+        "there is one, else with 1; with 69 as above",
     )
     options.add_argument("--json", action="store_true", help="for programs")
     args = parser.parse_args(argv)
@@ -562,7 +590,8 @@ def main(
     if not all(map(_begins_a_uuid, args.free or ())):
         parser.error("--free takes UUIDs of cards: GPU-...")
 
-    if not (p.state / "cards").is_dir():
+    asks = args.list_free or args.free is not None
+    if not asks and not (p.state / "cards").is_dir():
         print("wangcoin is not installed", file=sys.stderr)
         return 1
     try:
@@ -570,8 +599,8 @@ def main(
             return release(p, *drop)
         if clear:
             return clear_error(p, clear)
-        if args.free is not None:
-            return free(p, host, args.free)
+        if asks:
+            return free(p, host, args.free or [])
         data = read(p, profiles, time.time())
     except OSError as error:
         print(f"wangcoin-status: {error}", file=sys.stderr)

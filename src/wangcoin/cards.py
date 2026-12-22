@@ -14,7 +14,8 @@ from pathlib import Path
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NAME = "(?:cgroup|sticky)-([0-9a-f]{8})-[0-9]+-[0-9a-f]{8}"  # of a registration
-PAUSE = r"/(?:.*/)?wangcoin-pause-[a-z0-9-]+\.service"  # the cgroup of a wangcoin-pause
+PAUSE = r"/(?:.*/)?wangcoin-pause-[a-z0-9-]+\.[0-9]+\.service"
+JOB = r"/(?:.*/)?gpu-yield-[^/]+\.scope"  # what gpu-yield makes for each GPU job  # the cgroup of a wangcoin-pause
 
 
 @dataclass(frozen=True)
@@ -161,13 +162,26 @@ def clean(p: Paths, where: str) -> list[Hold]:
     return rest
 
 
-def is_pause(h: Hold) -> bool:
-    """Whether it only keeps miners away: it is no work on a GPU."""
-    return h.kind == "cgroup" and bool(re.fullmatch(PAUSE, h.target))
+def own_job(p: Paths) -> str | None:
+    """The cgroup of the GPU job that this process is a part of."""
+    try:
+        cgroup = (p.locks.parent / "self/cgroup").read_bytes().decode()
+    except (OSError, UnicodeError):
+        return None
+    found = re.fullmatch(rf"0::({JOB})(/.*)?\n", cgroup)
+    return found and found[1]
 
 
-def only_paused(p: Paths, minor: int) -> bool:
-    """Whether a card's lock is held, and by nothing but pauses."""
+def is_nobodys(h: Hold, own: str | None) -> bool:
+    """Whether it is no work of somebody else: a pause only keeps miners away, and `own`
+    is the caller's own GPU job."""
+    if h.kind != "cgroup":
+        return False
+    return h.target == own or bool(re.fullmatch(PAUSE, h.target))
+
+
+def nobodys_lock(p: Paths, minor: int, own: str | None) -> bool:
+    """Whether a card's lock is held, and by nothing but pauses and `own`."""
     try:
         at = os.stat(p.state / "cards" / str(minor))
         # Read twice: the kernel gives the list in pieces, and one lock can be left out.
@@ -181,7 +195,8 @@ def only_paused(p: Paths, minor: int) -> bool:
             cgroup = (p.locks.parent / pid / "cgroup").read_bytes().decode()
         except (OSError, UnicodeError):
             return False
-        if kind != "READ" or not re.fullmatch(f"0::{PAUSE}\n", cgroup):
+        ours = own and cgroup.startswith((f"0::{own}\n", f"0::{own}/"))
+        if kind != "READ" or not (ours or re.fullmatch(f"0::{PAUSE}\n", cgroup)):
             return False
     return bool(holders)
 

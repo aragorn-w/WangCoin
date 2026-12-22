@@ -29,11 +29,9 @@ from wangcoin.cards import (
     gpu_minors,
     gpu_slots,
     holds,
-    is_pause,
     live_claims,
     lock_is_free,
     miner_unit,
-    only_paused,
     populated,
 )
 
@@ -54,6 +52,7 @@ TEST_IDLE = "WANGCOIN_TEST_IDLE_S"
 NOTIFY_SOCKET = os.environ.pop("NOTIFY_SOCKET", None)
 PARTS = ("mining_s", "used_s", "held_idle_s", "idle_s")  # of an hour of a card
 TIMES = ("throttle_s", "starved_s")
+TEST_PROFILE = "fake"  # earns nothing: the market job must not expect a payout for it
 
 NOT_STARTED = 256  # no exit status: the service never ran
 # LogNamespace= makes the miners need these two.
@@ -210,15 +209,17 @@ def used_reason(minor: int, uuid: str, facts: Facts) -> str | None:
     return None
 
 
-def apart_from_pauses(p: Paths, facts: Facts) -> Facts:
-    """For `wangcoin-status --free`: wangcoin-pause keeps miners off a card, but nobody
-    works on it."""
-    held = {
-        where: [hold for hold in found if not is_pause(hold)]
-        for where, found in facts.holds.items()
-    }
-    free = {n: free or only_paused(p, n) for n, free in facts.lock_free.items()}
-    return replace(facts, holds=held, lock_free=free)
+def only_sampled(facts: Facts) -> Facts:
+    """What `wangcoin-status --free` cannot see by itself while this controller runs."""
+    return replace(
+        facts,
+        lock_free=dict.fromkeys(facts.lock_free, True),
+        holds=dict.fromkeys(facts.holds, []),
+        claims=[],
+        paused=False,
+        dpkg=False,
+        wolf_waits_s=None,
+    )
 
 
 @dataclass(frozen=True)
@@ -361,7 +362,7 @@ class Controller:
         self.queued: dict[int, bool] = {}  # whether systemd took the last start
         self.wipe: dict[int, str] = {}  # the driver with which data was left behind
         self.restarts: dict[int, int] = {}
-        self.used: dict[str, str | None] = {}  # UUID -> why, apart from pauses
+        self.used: dict[str, str | None] = {}  # UUID -> why, from only_sampled()
         self.foreign: set[int] = set()  # their miner, not ours, has yet to be stopped
         self.decided_at = clock()
         self.left_behind: tuple[float | None, float] = (
@@ -421,7 +422,7 @@ class Controller:
         inside = {n: populated(self.p, f"{SLICE}/{miner_unit(n)}") for n in self.cards}
         ended = {n: self._exit_code(n, units, inside[n]) for n in self.cards}
         facts = self._facts(inside)
-        others = apart_from_pauses(self.p, facts)
+        sampled = only_sampled(facts)
         stops, starts, found = set(self.foreign), {}, {}
         for minor, card in self.cards.items():
             code, unit = ended[minor], units.get(miner_unit(minor))
@@ -431,11 +432,11 @@ class Controller:
                 self._finish(card, code)
             out = self._out(card, driver)
             used = used_reason(minor, card.uuid, facts)
-            apart = used_reason(minor, card.uuid, others)
+            seen_used = used_reason(minor, card.uuid, sampled)
             if not driver:
-                used = apart = "no NVIDIA driver is loaded"
+                used = seen_used = "no NVIDIA driver is loaded"
             if inside[minor] is None:
-                used = apart = "whether a miner runs there cannot be read"
+                used = seen_used = "whether a miner runs there cannot be read"
             want, test = self._want(card, decision, driver)
             if card.running and code is None:
                 may_start = want == self.runs[minor].permit and minor not in restart
@@ -462,7 +463,7 @@ class Controller:
             if 3 <= card.fails != fails and code in BROKEN:
                 text = f"card {minor} does not mine: {card.fails} failures in a row, "
                 self.alert(f"broken-{minor}", f"{text}the last one: {BROKEN[code]}")
-            self.used[card.uuid] = apart
+            self.used[card.uuid] = seen_used
             found[minor] = (card, seen, bool(out), used, want)
         self._remove_permits()
         self._stop(stops, now)
@@ -903,7 +904,7 @@ class Controller:
             why = "Wolf is starting and has yet to register its cards"
         else:
             why = "the network of its last run is ending"
-        self._note_use(card, doing, used)
+        self._note_use(card, "test" if profile == TEST_PROFILE else doing, used)
         return {"doing": doing, "why": why, "idle_s": round(idle), "profile": profile}
 
     def _write_status(self, found: dict, decision, idle_s, live: bool) -> None:

@@ -141,9 +141,15 @@ def test_a_miner_is_the_first_to_go():
 def test_the_miners_have_a_journal_of_their_own():
     """So whatever they write takes no room from the host's."""
     named = {file.name: words(file, "LogNamespace") for file in UNITS.iterdir()}
-    assert {name: x for name, x in named.items() if x} == {
-        MINER_UNIT.name: ["wangcoin"]
-    }
+    # The forwarder writes a line for every connection that a miner makes too many.
+    own = {MINER_UNIT.name: ["wangcoin"], "fwd.service.in": ["wangcoin"]}
+    assert {name: x for name, x in named.items() if x} == own
+    for name in own:
+        limits = {
+            ("LogRateLimitIntervalSec", "30s"),
+            ("LogRateLimitBurst", "200"),
+        }
+        assert limits <= set(settings(UNITS / name))
     config = configparser.ConfigParser()
     config.optionxform = str
     config.read_string((UNITS / "journald.conf").read_text())

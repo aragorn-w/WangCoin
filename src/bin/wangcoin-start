@@ -14,6 +14,11 @@ if [ -e /var/lib/wangcoin/updating ]; then
     echo "an update is not finished: run install.py update once more" >&2
     exit 1
 fi
+rule=/etc/polkit-1/rules.d/49-wangcoin.rules
+if ! sudo test -e "$rule"; then
+    echo "$rule is missing: without it the controller cannot start a miner" >&2
+    exit 1
+fi
 sudo touch /var/lib/wangcoin/enabled
 sudo systemctl enable --now wangcoin.service wangcoin-market.timer
 echo "mining is switched on: a card is mined on once it has been unused for ten minutes"

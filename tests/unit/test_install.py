@@ -710,14 +710,17 @@ IN_USE = {
     "packages": dpkg_holds("lock"),
     "a front end for packages": dpkg_holds("lock-frontend"),
     "a job of the old gpu-job": (lambda site: site.flock_process(-60), "77"),
-    "a registration": (lambda site: site.hold(3, kind="sticky", target="x"), "card 3"),
+    "a registration": (lambda site: job_on(site, "3"), "card 3"),
     "a broken registration": (lambda site: site.hold(3).write_text(""), "card 3"),
     "a GPU claim": (lambda site: site.claim(site.paths.boot_id), "claim"),
-    "maintenance": (
-        lambda site: site.hold("maintenance", kind="sticky", target="x"),
-        "maintenance",
-    ),
+    "maintenance": (lambda site: job_on(site, "maintenance"), "maintenance"),
 }
+
+
+def job_on(site, place) -> None:
+    job = "/user.slice/gpu-yield-7-ab.scope"
+    site.cgroup(job, True)
+    site.hold(place, target=job)
 
 
 def before_install(site):
@@ -1706,22 +1709,68 @@ def test_after_a_killed_uninstall(installed, monkeypatch, action):
     installed.at("etc/systemd/system/wangcoin.service").unlink()
     refuses(installed.installer().update, "not installed")
     act = getattr(installed.installer(), action)
+    job = "/user.slice/gpu-yield-7-ab.scope"
+    installed.cgroup(job, True)
     before = installed.tree()
     with installed.locked(installed.kept / "cards/2", shared=True):
         refuses(act, "cards/2")
     with installed.locked(installed.kept / "sampler"):
         refuses(act, "sampler")
-    hold = installed.hold(1, kind="sticky", target="x")
+    hold = installed.hold(1, target=job)
     refuses(act, "card 1")
     hold.unlink()
+    installed.hold(2, kind="sticky", target="wolf")  # nobody can release it any more
     del before[f"{KEPT}/enabled"]
-    assert installed.tree() == before
+    del before[f"{KEPT}/holds/2"]
+    now = installed.tree()
+    assert {x: y for x, y in now.items() if f"{KEPT}/holds/2" not in x} == before
     act()
     if action == "install":
         assert (installed.state / "money/payouts.csv").read_text() == "y"
         assert check(installed) == []
         installed.installer().uninstall()
     assert kept(installed) == [KEPT] and names(installed.kept) == "money state"
+
+
+def test_an_uninstallation_killed_at_its_very_end(installed):
+    """Only empty folders are left, and maybe half a list of the profiles' miners."""
+    installed.installer().uninstall()
+    (installed.kept / "money").mkdir(parents=True)
+    installed.kept.joinpath("state").mkdir()
+    (installed.kept / "state/.profiles.json.new").write_text("{")
+    refuses(installed.installer().uninstall, "not installed")
+    assert kept(installed) == []
+    (installed.kept / "money").mkdir(parents=True)
+    (installed.kept / "money/payouts.csv").write_text("y")
+    refuses(installed.installer().uninstall, "not installed")
+    assert (installed.kept / "money/payouts.csv").exists()
+
+
+def test_the_installed_host_file_goes_last(installed, monkeypatch):
+    """A next `uninstall` may have nothing else to go by."""
+    gone, real = [], install.remove
+    monkeypatch.setattr(install, "remove", lambda path: (gone.append(path), real(path)))
+    installed.installer().uninstall()
+    assert gone[-2:] == [installed.kept, installed.at("etc/wangcoin")]
+    assert kept(installed) == []
+
+
+def test_check_names_what_a_killed_run_has_left(installed):
+    (installed.at("opt/wangcoin.staging") / "miners").mkdir(parents=True)
+    said = "left by a run that was killed: /opt/wangcoin.staging"
+    assert check(installed) == [said]
+    installed.installer().update()
+    assert check(installed) == []
+
+
+@pytest.mark.parametrize("folder", ["money", "holds/0", "cards"])
+def test_check_when_a_file_has_taken_the_place_of_a_folder(installed, folder):
+    path = installed.state / folder
+    shutil.rmtree(path)
+    path.touch()
+    installer = installed.installer()
+    installer.real = True  # it looks at the owners, too
+    assert any(folder in line for line in installer.check())
 
 
 def test_a_miner_that_a_killed_uninstall_has_left(site):

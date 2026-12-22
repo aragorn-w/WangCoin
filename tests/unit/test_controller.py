@@ -574,6 +574,8 @@ def m(host, monkeypatch):
     monkeypatch.setattr(
         controller, "notify", lambda text: machine.watchdog.append((text, machine.now))
     )
+    # The profile of these tests counts as one that earns, unless a test says otherwise.
+    monkeypatch.setattr(controller, "TEST_PROFILE", "x")
     machine.decide()
     return machine
 
@@ -2100,23 +2102,22 @@ def test_who_uses_a_card(m):
     m.tick(3)
     assert m.status(1)["doing"] == "out"
     assert used() == [None, None, "process 71 uses it", None]
-    m.host.hold(1, "sticky", "wolf")
+    m.host.hold(1, "sticky", "wolf")  # wangcoin-status sees that by itself
     m.tick()
-    assert used() == [None, "held by wolf", "process 71 uses it", None]
+    assert used() == [None, None, "process 71 uses it", None]
 
 
-def test_a_pause_is_nobodys_work(m, monkeypatch):
-    """wangcoin-pause: no miner, but the card is free for everybody else."""
-    pause = "/user.slice/app.slice/wangcoin-pause-a.service"
+def test_what_wangcoin_status_sees_by_itself(m):
+    """It can tell a pause or its own job from the work of others; that is not done here."""
+    pause = "/user.slice/app.slice/wangcoin-pause-a.17.service"
     m.until_mining()
     m.host.cgroup(pause, True)
     m.host.hold(0, target=pause)
-    monkeypatch.setattr(controller, "only_paused", lambda p, minor: minor == 0)
     m.stop(0)
     with m.host.locked(m.p.state / "cards/0", shared=True):
         m.tick(2)
         assert m.status(0)["doing"] == "used"
-        assert m.status(0)["why"] == "job in wangcoin-pause-a.service"
+        assert m.status(0)["why"] == "job in wangcoin-pause-a.17.service"
         assert m.status()["used"][CARD_0] is None
         for file in (m.p.state / "holds/0").iterdir():
             file.unlink()  # wangcoin-status --release, while the pause goes on
@@ -2150,6 +2151,16 @@ def pressure(m, value):
     (m.p.cgroup / "wangcoin.slice/cpu.pressure").write_text(
         f"some avg10=1.00 avg60=2.00 avg300={value} total=5\nfull avg300=99.00\n"
     )
+
+
+def test_mining_for_a_test_is_no_mining_time(m, monkeypatch):
+    """The market job would expect the pool to have paid for it."""
+    monkeypatch.setattr(controller, "TEST_PROFILE", "fake")
+    m.until_mining()
+    m.tick(10, seconds=30)
+    line = m.status()["hour"]["cards"]["0"]
+    assert m.status(0)["doing"] == "mining"
+    assert line["mining_s"] == 0 and line["idle_s"] >= 300
 
 
 def test_an_hour(m):

@@ -20,6 +20,10 @@ User=wangcoin-fwd
 Slice=wangcoinfwd.slice
 RuntimeDirectory=wangcoin-fwd
 RuntimeDirectoryPreserve=yes
+# The miners' journal and limits: a miner can make it write a line for each connection.
+LogNamespace=wangcoin
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
 TimeoutStartSec=infinity
 TimeoutStopSec=5
 # A second layer below the checks in `forward`. 127.0.0.53 answers its name lookups.

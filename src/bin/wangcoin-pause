@@ -3,11 +3,11 @@
 #
 # Stops the miners and keeps them off the GPUs (or off the ones named) for TIME: 90m, 8h,
 # 2d; at most seven days, so that a forgotten one ends. Returns when they are gone, so
-# that nvidia-smi shows what is left.
-# For programs that look for an empty GPU before they start: gpu-job itself needs no pause.
-# It ends after TIME, with `wangcoin-resume NAME`, or at a reboot. NAME says whose pause
-# this is, for example your project: pauses with other names go on beside it, the same
-# name again starts it anew. Nobody else is kept off the GPUs.
+# that nvidia-smi shows what is left. Nobody else is kept off the GPUs.
+# For programs that look for an empty GPU by themselves and cannot be changed. All others
+# ask `wangcoin-status --free UUID` and then call gpu-job, which removes a miner.
+# NAME says whose pause this is, for example your project. Each call makes a pause of its
+# own, which ends after TIME, or at a reboot. `wangcoin-resume NAME` ends all with a name.
 # Exit status: 0 done, 64 wrong usage, 76 a miner could not be stopped.
 #
 # It is a GPU job like any other: gpu-yield around a sleep, in a service of its own.
@@ -37,24 +37,40 @@ for card; do
 done
 cards=${cards:-all}
 
-home=${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}
-gpu_yield=$(command -v gpu-yield || echo "$home/.local/bin/gpu-yield")
-unit=wangcoin-pause-$name.service
+# As after an uninstallation that has yet to finish.
+if [ ! -e /var/lib/wangcoin ] && [ ! -e /sys/fs/cgroup/wangcoin.slice ]; then
+    echo "wangcoin is not installed, so there are no miners"
+    exit 0
+fi
+read='import json, sys; print(json.load(open(sys.argv[1]))["gpu_yield"])'
+gpu_yield=$(python3 -I -c "$read" /etc/wangcoin/host.json 2>/dev/null)
+[ -x "$gpu_yield" ] || {
+    echo "wangcoin-pause: no gpu-yield in /etc/wangcoin/host.json" >&2
+    exit 76
+}
+unit=wangcoin-pause-$name.$(date +%s%N).service
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 # One at a time. `command` keeps a failed exec from ending the shell with another status.
 command exec 9>"$XDG_RUNTIME_DIR/wangcoin-pause.lock" && flock 9 || exit 76
-systemctl --user stop "$unit" 2>/dev/null # no miner starts within ten minutes of that
-# It counts as started once the command inside runs: then the miners have gone.
-if ! systemd-run --user --quiet --collect --unit="$unit" --service-type=notify \
-    --property=NotifyAccess=all --expand-environment=no "$gpu_yield" --cards "$cards" -- \
-    sh -c 'sleep "$1" & sleep 0.1; kill -0 $! && { systemd-notify --ready; wait; }' \
-    sh "$time"; then
-    echo "wangcoin-pause: failed, see journalctl --user -u $unit and -t gpu-yield" >&2
+give_up() {
     systemctl --user stop "$unit" 2>/dev/null
     case $(systemctl --user show --property=ActiveState --value "$unit") in
     inactive | failed) ;;
     *) echo "it may be on all the same: wangcoin-resume $name" >&2 ;;
     esac
     exit 76
+}
+# Stopped twice: the first one is lost if systemd-run has yet to ask for the service.
+run=
+trap 'systemctl --user stop "$unit" 2>/dev/null; wait $run; give_up' HUP INT TERM
+# It counts as started once the command inside runs: then the miners have gone.
+systemd-run --user --quiet --collect --unit="$unit" --service-type=notify \
+    --property=NotifyAccess=all --expand-environment=no "$gpu_yield" --cards "$cards" -- \
+    sh -c 'sleep "$1" & sleep 0.1; kill -0 $! && { systemd-notify --ready; wait; }' \
+    sh "$time" & # so that a signal is not kept waiting
+run=$!
+if ! wait $run; then
+    echo "wangcoin-pause: failed, see journalctl --user -u $unit and -t gpu-yield" >&2
+    give_up
 fi
 echo "no miner on $cards for $time, or until: wangcoin-resume $name"

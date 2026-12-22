@@ -1,27 +1,27 @@
 #!/bin/sh
 # usage: wangcoin-resume [NAME]
 #
-# Ends the pause NAME of wangcoin-pause. Without NAME it lists the pauses there are.
+# Ends every pause that wangcoin-pause has made with this NAME. Without NAME it lists the
+# names there are.
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-if [ $# = 0 ]; then
-    units=$(systemctl --user list-units --no-legend --plain 'wangcoin-pause-*.service') ||
-        exit 1
-    echo "$units" | sed -n 's/^wangcoin-pause-\([^ ]*\)\.service .*/\1/p'
-    exit 0
-fi
 usage() {
-    sed -n '2,/^$/s/^# \{0,1\}//p' "$0" >&2
+    sed -n '2,/^export/s/^# \{0,1\}//p' "$0" >&2
     exit 64
 }
-[ $# = 1 ] && [ ${#1} -le 100 ] || usage
-case $1 in '' | *[!a-z0-9-]*) usage ;; esac
+[ $# -le 1 ] && [ ${#1} -le 100 ] || usage
+[ $# = 0 ] || case $1 in '' | *[!a-z0-9-]*) usage ;; esac
 # A pause that is just beginning is there after that.
-command exec 9>"$XDG_RUNTIME_DIR/wangcoin-pause.lock" && flock 9 || exit 1
-case $(systemctl --user show --property=ActiveState --value "wangcoin-pause-$1.service") in
-inactive | failed)
+[ $# = 0 ] || { command exec 9>"$XDG_RUNTIME_DIR/wangcoin-pause.lock" && flock 9; } || exit 1
+units=$(systemctl --user list-units --no-legend --plain "wangcoin-pause-${1-*}.*.service") ||
+    exit 1
+if [ $# = 0 ]; then
+    echo "$units" | sed -n 's/^wangcoin-pause-\([^ .]*\)\..*/\1/p' | sort -u
+    exit 0
+fi
+units=$(echo "$units" | cut -d ' ' -f 1)
+if [ -z "$units" ]; then
     echo "there is no pause named $1" >&2
     exit 1
-    ;;
-esac
-systemctl --user stop "wangcoin-pause-$1.service" || exit 1
+fi
+systemctl --user stop $units || exit 1
 echo "the pause $1 has ended: a card is mined on once it has been unused for ten minutes"

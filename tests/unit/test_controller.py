@@ -469,6 +469,7 @@ class Machine:
         units = [word for word in argv if word.endswith(".service")]
         if verb == "show":
             patterns = [word for word in argv if "*" in word]
+            units += [x for x in argv if x.endswith(".socket") and "*" not in x]
             for name in self.units:  # a pattern finds only loaded units
                 units += [name for p in patterns if fnmatch(name, p)]
             blocks = ("\n".join(map("=".join, self.unit(u).items())) for u in units)
@@ -1668,7 +1669,7 @@ def test_ended_with_0(m):
     assert m.controller.cards[0].fails == 1 and not m.controller.cards[0].running
 
 
-@pytest.mark.parametrize("what", ["net", "socket", "start", "kept"])
+@pytest.mark.parametrize("what", ["net", "socket", "journal", "start", "kept"])
 def test_a_start_that_never_ran(m, what):
     """What a miner needs has failed; systemd did not take the start; or the unit still
     shows its run before."""
@@ -1692,6 +1693,8 @@ def test_a_start_that_never_ran(m, what):
         m.network(0)["ActiveState"] = "failed"
     if what == "socket":
         m.unit(f"wangcoin-fwd-pool@{0}.socket")["ActiveState"] = "failed"
+    if what == "journal":
+        m.unit(controller.JOURNAL[1])["ActiveState"] = "failed"
     m.tick()
     assert m.residue(0) == "none\n"
     for _ in range(2):

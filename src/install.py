@@ -7,7 +7,8 @@ install    everything; refuses while anything uses a GPU or could start to. Undo
            again if after that the host's gpu-job cannot run a job
 update     replaces code, units, profiles and miners while mining is off, and adds
            cards that are new
-uninstall  switches mining off and removes everything but the records
+uninstall  switches mining off and removes everything but the records. Without a usable
+           host.json in DIR it takes the installed one
 check      says how the host differs from the repository; changes nothing
 
 DIR (default: local/ in the repository) holds host.json, payout/ and miners/.
@@ -20,6 +21,7 @@ any time: while wangcoin is not installed it is called /var/lib/wangcoin.kept. T
 that a GPU job can see, and it happens while this program holds every lock that a GPU
 job takes. After a run that was killed, `install` and `uninstall` both put things right;
 the file `untried` tells them of an installation beside which no GPU job has run yet.
+Only that one is also taken away without the locks: there is no miner beside it.
 """
 
 import argparse
@@ -52,6 +54,10 @@ from wangcoin import cards, payout  # noqa: E402
 OPT = "opt/wangcoin"
 UNITS = "etc/systemd/system"
 DROP_IN = f"{UNITS}/wangcoin-miner@.service.d/endpoints.conf"
+NAMESPACE = "wangcoin"  # of the miners' journal, as in their unit
+JOURNAL = f"etc/systemd/journald@{NAMESPACE}.conf"
+JOURNALD = f"systemd-journald@{NAMESPACE}.service"
+JOURNALS = f"systemd-journald*@{NAMESPACE}.*"  # with its two sockets
 RECORDS = ("money", "state")  # in /var/lib/wangcoin; removed only if they are empty
 ENABLED = ("wangcoin-market.timer", "wangcoin.service")
 MARKS = "state/profiles.json"  # which miner each profile ever installed here had
@@ -64,6 +70,7 @@ CGROUPS = (
     "/system.slice/wangcoin-market.service",
 )
 NAME = "[a-z0-9-]+"
+KILL_LIMIT = 5  # seconds that a killed command gets to end
 STOP_LIMIT = 60  # seconds until everything of ours must have stopped
 CARDS_LIMIT = 5  # seconds until every card's lock must have been free
 JOB_LIMIT = 30  # seconds in which a GPU job must have run after an installation
@@ -79,7 +86,7 @@ def run(*argv, limit: float = 60) -> subprocess.CompletedProcess:
     argv = [str(word) for word in argv]
     pipe = subprocess.PIPE
     try:
-        with subprocess.Popen(
+        process = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=pipe,
@@ -87,15 +94,22 @@ def run(*argv, limit: float = 60) -> subprocess.CompletedProcess:
             text=True,
             errors="replace",
             process_group=0,
-        ) as process:
-            try:
-                out, err = process.communicate(timeout=limit)
-            except BaseException:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                raise
+        )
+        try:
+            out, err = process.communicate(timeout=limit)
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            # Not for ever: one that is stuck in the kernel stays there.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(KILL_LIMIT)
+            process.stdout.close()
+            process.stderr.close()
+            raise
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise Refused(f"{argv[0]}: {error}") from None
+        stuck = isinstance(error, subprocess.TimeoutExpired) and process.poll() is None
+        more = f", and process {process.pid} cannot be ended" if stuck else ""
+        raise Refused(f"{argv[0]}: {error}{more}") from None
     return subprocess.CompletedProcess(argv, process.returncode, out, err)
 
 
@@ -104,6 +118,11 @@ def must(*argv, limit: float = 60) -> str:
     if done.returncode:
         raise Refused(f"{argv[0]} ended with {done.returncode}: {done.stderr.strip()}")
     return done.stdout
+
+
+def said(error: BaseException) -> str:
+    known = isinstance(error, Refused | OSError)
+    return str(error) if known else type(error).__name__
 
 
 def lock(file) -> bool:
@@ -128,6 +147,11 @@ def belongs(path: Path, user: str, group: str | None = None) -> bool:
         return (info.st_uid, info.st_gid) == (pwd.getpwnam(user).pw_uid, number)
     except KeyError:  # there is no such user or group yet
         return False
+
+
+def temporary(path: Path) -> Path:
+    """What a file is called until it is complete."""
+    return path.with_name(f".{path.name}.new")
 
 
 def remove(path: Path) -> None:
@@ -198,6 +222,8 @@ class Installer:
             host = json.loads(self.host)
             self.user, self.profiles = host["user"], host["profiles"]
             self.locks, self.gpu_yield = host["install_locks"], Path(host["gpu_yield"])
+            self.gpu_job = self.gpu_yield.with_name("gpu-job")
+            self.claims = Path(host["claims"])
             # What the controller needs is checked here, too.
             paths = [host["claims"], host["pause"], host["gpu_yield"], *self.locks]
             alert = host["alert"]
@@ -210,7 +236,6 @@ class Installer:
         for path in (*paths, *(alert[:1] or [None])):
             if not isinstance(path, str) or not path.startswith("/"):
                 raise Refused(f"host.json: not a full path: {path!r}")
-        self.gpu_job = self.gpu_yield.with_name("gpu-job")
         self.paths = cards.Paths(
             state=root / "var/lib/wangcoin",
             run=root / "run/wangcoin",
@@ -228,12 +253,29 @@ class Installer:
         self.untried = self.state / "untried"  # until a GPU job has run beside it
         self.updating = self.state / "updating"  # what is installed may be a mixture
         self.opt, self.staging = root / OPT, root / f"{OPT}.staging"
+        self.etc = root / "etc/wangcoin"
         # Filled by plan(): path below the root -> content and mode; folder in miners/
         # -> archive, sha256 and profile; profile -> its program; name -> host and port.
         self.files: dict[str, tuple[bytes, int]] = {}
         self.miners: dict[str, tuple[str, str, str]] = {}
         self.programs: dict[str, PurePosixPath] = {}
         self.endpoints: dict[str, tuple[str, int]] = {}
+
+    def usable(self) -> bool:
+        """Whether the files are there that host.json names and `uninstall` needs. The
+        admission lock may be missing where it can be made, and the folder of the
+        claims where none was ever made."""
+
+        def missing(path: Path) -> bool:
+            return not os.path.lexists(path) and path.parent.is_dir()
+
+        return (self.claims.is_dir() or missing(self.claims)) and all(
+            os.path.isfile(file)
+            or Path(file).name == ADMISSION
+            and missing(Path(file))
+            and os.access(Path(file).parent, os.W_OK)
+            for file in (self.gpu_job, *self.locks)
+        )
 
     # --- what belongs on the host
 
@@ -248,6 +290,7 @@ class Installer:
         # gputest is built from this copy, which shows `check` whether it is current.
         self._text(f"{OPT}/lib/gputest.c", (src / "gpu/gputest.c").read_text())
         self._text("etc/wangcoin/host.json", self.host)
+        self._text(JOURNAL, (self.repo / "units/journald.conf").read_text())
         for name in self.profiles:
             try:
                 self._profile(name)
@@ -334,6 +377,10 @@ class Installer:
             self._text(DROP_IN, f"# Every endpoint of every profile.\n{text}")
 
     def _unit(self, name: str, text: str) -> None:
+        # Any other could replace one of the host's, and `uninstall` would not find it.
+        match(
+            r"wangcoin[a-z0-9@-]*\.(service|socket|slice|timer)", name, "a unit's name"
+        )
         text = text.replace("@USER@", self.user)
         if left := re.search("@[A-Z]+@", text):
             raise Refused(f"unit {name}: {left[0]} has no value")
@@ -357,7 +404,7 @@ class Installer:
 
     def folders(self, state: Path) -> dict[Path, str]:
         """Folder -> owner, parents first. Everybody may read them."""
-        user, etc = self.user, self.root / "etc/wangcoin"
+        user, etc = self.user, self.etc
         places = [*sorted(self.minors), "maintenance"]
         code = {folder for path in self.files for folder in PurePosixPath(path).parents}
         code = {self.root / folder for folder in code if folder.is_relative_to(OPT)}
@@ -384,6 +431,13 @@ class Installer:
         units = self.root / UNITS
         return [*units.glob("wangcoin*"), *units.glob(".wangcoin*.new")]
 
+    def our_journal(self) -> list[Path]:
+        """What the miners' journal needs and leaves behind."""
+        found = [self.root / JOURNAL, temporary(self.root / JOURNAL)]
+        for folder in ("var/log/journal", "run/log/journal"):
+            found += (self.root / folder).glob(f"*.{NAMESPACE}")
+        return [*found, self.root / f"run/systemd/journal.{NAMESPACE}"]
+
     def our_links(self) -> list[Path]:
         links = (self.root / "usr/local/bin").glob("wangcoin-*")
         links = [path for path in links if path.is_symlink()]
@@ -396,20 +450,25 @@ class Installer:
         wanted |= {self.opt / f"miners/{folder}" for folder in self.miners}
         found = [path for path in self.our_units() if path.is_file()]
         found += [self.root / DROP_IN, *self.our_links()]
-        for folder in ((self.root / DROP_IN).parent, self.root / "etc/wangcoin"):
+        found.append(temporary(self.root / JOURNAL))
+        for folder in ((self.root / DROP_IN).parent, self.etc):
             found += folder.rglob(".*.new")  # of a run that was killed
         for folder in self.opt.glob("*"):
+            if folder.is_symlink():  # what it leads to is not ours
+                found.append(folder)
+                continue
             deep = folder.name != "miners"
             files = folder.rglob("*") if deep else folder.glob("*")
-            found += [path for path in files if not (deep and path.is_dir())]
+            found += [x for x in files if not deep or x.is_symlink() or not x.is_dir()]
         return [path for path in found if path not in wanted and os.path.lexists(path)]
 
     def ours(self) -> list[Path]:
         """Everything that `uninstall` removes once /var/lib/wangcoin has its other name.
         Without that folder and with nothing here, nothing is installed."""
-        found = [self.opt, self.staging, self.root / "etc/wangcoin"]
-        found += [self.root / "run/wangcoin-fwd", *self.our_units(), *self.our_links()]
-        return [path for path in found if os.path.lexists(path)] + self.not_kept()
+        found = [self.opt, self.staging, self.root / "run/wangcoin-fwd"]
+        found += [*self.our_units(), *self.our_links(), *self.our_journal()]
+        found += [*self.not_kept(), self.etc]  # last, since `uninstall` may read it
+        return [path for path in found if os.path.lexists(path)]
 
     def not_kept(self) -> list[Path]:
         return [path for path in self.kept.glob("*") if path.name not in RECORDS]
@@ -423,6 +482,9 @@ class Installer:
         try:
             if not lock(folder):
                 raise Refused("another install.py is running")
+            for path in (self.state, self.kept):
+                if path.is_symlink():  # what else is there might not be ours
+                    raise Refused(f"{path} is a link")
             yield
         finally:
             os.umask(umask)
@@ -468,6 +530,8 @@ class Installer:
             self.refuse_use()
             self.refuse_packages()
             self.refuse_reserved(self.paths)
+            if claims := cards.live_claims(self.claims, self.paths.boot_id):
+                raise Refused(f"a GPU claim in {self.claims}: {', '.join(claims)}")
             yield
 
     def refuse_use(self) -> None:
@@ -521,6 +585,21 @@ class Installer:
         if running := self.running():
             raise Refused(f"still running, or cannot be told: {running}")
 
+    def refuse_another_user(self) -> None:
+        """The one of before could not register a GPU job any more."""
+        was = _load(self.etc / "host.json").get("user")
+        same = was == self.user
+        if was is None:  # it cannot be read
+            holds = self.state / "holds"
+            was = f"the owner of {holds}/*"
+            ours = [belongs(folder, self.user) for folder in holds.glob("*")]
+            same = not self.real or (any(ours) and all(ours))
+        if not same:
+            raise Refused(
+                f"host.json: the user is {self.user}, but {was} is installed: for "
+                "another one, uninstall and install"
+            )
+
     def running(self) -> str:
         """Only the cgroups count; systemd can call a unit stopped that is not."""
         there = [x for x in CGROUPS if cards.populated(self.paths, x) is not False]
@@ -544,6 +623,7 @@ class Installer:
                     except BaseException as error:
                         raise self.undo(error, contextlib.nullcontext()) from None
                 self.try_a_job()
+                self.sync()
                 self.untried.unlink()
             except BaseException as error:
                 if not placing or not os.path.lexists(self.state):
@@ -557,6 +637,7 @@ class Installer:
                 raise Refused("not installed")
             if self.untried.exists():
                 raise Refused("the installation is unfinished: run install again")
+            self.refuse_another_user()
             self.refuse_unless_off(self.paths)
             with self.prepared(self.state):
                 new = self.minors - self.installed()
@@ -565,18 +646,20 @@ class Installer:
                     self.refuse_unless_off(self.paths)
                     self.refuse_packages()
                     self.updating.touch(0o644)
+                    self.sync()
                     self.place(self.state)
                     for minor in new:  # it has its folder in holds/ by now
                         (self.cards / str(minor)).touch(0o644)
-                    self.updating.unlink()
+                self.sync()
+                self.updating.unlink()
 
     def uninstall(self) -> None:
         with self.only_one():
             if not self.ours() and not os.path.lexists(self.state):
                 raise Refused("not installed")
-            self.refuse_packages()
-            self.enabled.unlink(missing_ok=True)
             try:
+                self.refuse_packages()
+                self.enabled.unlink(missing_ok=True)
                 self.stop_everything()
                 with self.alone():
                     self.take_away()
@@ -584,15 +667,19 @@ class Installer:
             except (Refused, OSError) as error:
                 if os.path.lexists(self.enabled) or not self.state.exists():
                     raise
-                raise Refused(
-                    f"{error}. Mining is switched off, but wangcoin is still installed"
-                ) from None
+                left = ", but wangcoin is still installed"
+                if self.untried.exists():  # and maybe no GPU job runs beside it
+                    left = f". {self.step_aside()}"
+                raise Refused(f"{error}. Mining is switched off{left}") from None
 
     def check(self) -> list[str]:
         """What is missing or different; [] if nothing is."""
         self.plan()
-        if not self.ours() and not os.path.lexists(self.state):
-            return ["not installed"]
+        if not os.path.lexists(self.state):
+            half = "half removed: run install or uninstall"
+            return [half if self.ours() else "not installed"]
+        if self.opt.is_symlink():  # what it leads to is not ours
+            return [f"/{OPT} is a link"]
         folder, file, link = stat.S_IFDIR | 0o755, stat.S_IFREG, stat.S_IFLNK | 0o777
         miners = [self.opt / f"miners/{name}" for name in self.miners]
         folders = [*self.folders(self.state), *miners, self.cards]
@@ -650,7 +737,8 @@ class Installer:
         if self.user not in (entry.pw_name for entry in pwd.getpwall()):
             raise Refused(f"there is no user {self.user}")
         self.plan()
-        for folder in self.folders(state):
+        folders = [*self.folders(self.state), *self.folders(self.kept)]
+        for folder in (*folders, (self.root / DROP_IN).parent):
             if os.path.lexists(folder) and (folder.is_symlink() or not folder.is_dir()):
                 raise Refused(f"{folder} is not a folder")
         users = (self.repo / "units/sysusers.conf").read_text()
@@ -687,6 +775,8 @@ class Installer:
         there = self.opt / "miners" / folder
         if keep and os.path.lexists(there):
             mark = there.with_name(f"{folder}.sha256")
+            if there.is_symlink() or mark.is_symlink():
+                raise Refused(f"{there} or its .sha256 is a link")
             if not mark.is_file() or mark.read_text() != f"{sha256}\n":
                 raise Refused(f"profile {profile}: another {there} is installed")
             return
@@ -732,10 +822,13 @@ class Installer:
         for path, (data, mode) in self.files.items():
             self.write(self.root / path, data, mode)
         # The miners after their .sha256: without one they would not be trusted.
-        for folder in (self.staging / "miners").iterdir():
+        miners = list((self.staging / "miners").iterdir())
+        if miners and state == self.state:  # `update` could not mend an empty one
+            self.sync()
+        for folder in miners:
             folder.rename(self.opt / "miners" / folder.name)
         for link, target in self.commands().items():
-            remove(link)
+            link.unlink(missing_ok=True)
             link.symlink_to(target)
         # A miner's .sha256 before the miner, so that half of one is never trusted.
         for path in sorted(self.strays(), key=lambda path: path.suffix != ".sha256"):
@@ -745,6 +838,15 @@ class Installer:
                     path.parent.rmdir()  # once it is empty
         if self.real:
             must("/usr/bin/systemctl", "daemon-reload")
+            # Its new settings count from its next start.
+            must("/usr/bin/systemctl", "try-restart", JOURNALD)
+
+    def sync(self) -> None:
+        """After this, a power cut takes away nothing of what is in its place."""
+        if self.real:
+            # The folders around our own, which `update` may have to make again.
+            places = [self.opt.parent, self.root / UNITS, self.root / "usr/local/bin"]
+            must("/usr/bin/sync", "-f", *places, self.state.parent, limit=180)
 
     def forget(self, state: Path) -> None:
         """What was found for the payout addresses of before."""
@@ -797,7 +899,7 @@ class Installer:
     def write(self, path: Path, data: bytes, mode: int, owner=None) -> None:
         """The file appears at once, complete and with its owner."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        new = path.with_name(f".{path.name}.new")
+        new = temporary(path)
         remove(new)
         with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
             f.write(data)
@@ -853,11 +955,28 @@ class Installer:
             with locks:
                 self.take_away()
                 self.remove_everything()
-        except (Refused, OSError) as another:
-            return Refused(
-                f"{error}. This could not be undone, so run uninstall: {another}"
-            )
+        except (Refused, OSError, KeyboardInterrupt, SystemExit) as another:
+            left = "To remove the rest, run uninstall"
+            if os.path.lexists(self.state):
+                left = self.step_aside()
+            why = f"{said(error)}. This could not be undone: {said(another)}"
+            return Refused(f"{why}. {left}")
         return error
+
+    def step_aside(self) -> str:
+        """Without the locks, only gives the folder its other name, so that GPU jobs run
+        again. They need to find it only if there is a miner. Beside `untried` there is
+        none: wangcoin-start refuses, and it takes the lock that we hold on /opt. Returns
+        what is left to do."""
+        try:
+            self.refuse_unless_off(self.paths)
+            self.state.rename(self.kept)
+        except (Refused, OSError) as error:
+            # With the lock that keeps wangcoin-start away.
+            command = f"wangcoin-stop && mv -T {self.state} {self.kept}"
+            command = f"sudo flock -n {self.opt.parent} sh -c '{command}'"
+            return f"GPU jobs may be refused until you run: {command} ({error})"
+        return "GPU jobs run as before. To remove the rest, run uninstall later"
 
     def take_away(self) -> None:
         """After this /var/lib/wangcoin does not exist, and no job has a card's lock or a
@@ -885,6 +1004,8 @@ class Installer:
     def remove_everything(self) -> None:
         if self.real:
             run("/usr/bin/systemctl", "reset-failed", "wangcoin*")
+            # Without miners it goes on, to forget in time what they wrote.
+            must("/usr/bin/systemctl", "stop", JOURNALS, limit=180)
         for path in self.our_units():
             remove(path)
         if self.real:
@@ -894,6 +1015,27 @@ class Installer:
         marks = self.kept / MARKS  # no record by itself
         if all(path.is_dir() or path == marks for path in self.kept.rglob("*")):
             remove(self.kept)
+
+
+def installer_for(action: str, repo: Path, local: Path, root: Path, real: bool):
+    """`uninstall` can go by the installed host.json, if the repository's is no use."""
+    try:
+        installer = Installer(repo, local, root, real)
+        if action != "uninstall" or installer.usable():
+            return installer
+        why = f"{local / 'host.json'} names a file that does not exist"
+    except (Refused, OSError) as error:
+        if action != "uninstall":
+            raise
+        installer, why = None, error
+    with contextlib.suppress(Refused, OSError):
+        installed = Installer(repo, root / "etc/wangcoin", root, real)
+        if installer is None or installed.usable():
+            print(f"{why}: using /etc/wangcoin/host.json", file=sys.stderr)
+            return installed
+    if installer is None:
+        raise why
+    return installer
 
 
 def main(argv: list[str]) -> int:
@@ -916,7 +1058,8 @@ def main(argv: list[str]) -> int:
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda number, _: sys.exit(128 + number))
     try:
-        installer = Installer(repo, args.local, root, real=not args.no_systemd)
+        real = not args.no_systemd
+        installer = installer_for(args.action, repo, args.local, root, real)
         found = getattr(installer, args.action)()
     except (Refused, OSError) as error:
         print(f"{args.action}: {error}", file=sys.stderr)
@@ -926,7 +1069,7 @@ def main(argv: list[str]) -> int:
         return 0
     for line in found or ():
         print(line)
-    if found != ["not installed"]:
+    if os.path.lexists(installer.state):
         enabled = os.path.lexists(installer.enabled)
         print(f"installed, {'enabled' if enabled else 'disabled'}")
     return 2 if found else 0

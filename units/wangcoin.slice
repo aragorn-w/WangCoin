@@ -7,5 +7,4 @@ CPUWeight=idle
 CPUQuota=1600%
 MemoryMax=32G
 MemorySwapMax=0
-IOWeight=1
 IOReadBandwidthMax=/opt 50M

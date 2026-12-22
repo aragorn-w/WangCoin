@@ -30,6 +30,10 @@ GPU_YIELD = REPO / "local/proposals/files/gpu-yield"  # not in the public reposi
 LOCKS = ("run", "transcription", "owner", "maintenance", "admission")
 KEPT = "var/lib/wangcoin.kept"  # what /var/lib/wangcoin is called when not installed
 MINER = "/opt/wangcoin/miners/miner-1.0"
+# In pieces, or they would look like mail addresses.
+JOURNALD = "systemd-journald@" + "wangcoin.service"
+JOURNALS = "systemd-journald*@" + "wangcoin.*"  # its sockets, too
+JOURNAL = "etc/systemd/journald@" + "wangcoin.conf"
 FREE = subprocess.CompletedProcess([], 1, "", "")
 BUSY = subprocess.CompletedProcess([], 0, " 4242", "/dev/nvidia0:")
 CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -80,6 +84,7 @@ class Site(Host):
         self.fuser, self.jobs, self.units = FREE, [], ""
         self.job = subprocess.CompletedProcess([], 0, "", "")  # what gpu-job answers
         self.on_fuser = self.on_stop = self.on_reload = self.on_job = lambda: None
+        self.on_sync = lambda: None
         self._repository()
         self._host(tmp)
         self.paths = self.installer().paths
@@ -132,7 +137,7 @@ class Site(Host):
         self.host = {
             "user": "daemon",  # any that exists here
             "gpu_yield": str(tmp / "bin/gpu-yield"),
-            "claims": "/claims",
+            "claims": str(tmp / "claims"),
             "pause": "/pause",
             "alert": ["/bin/alert", "us"],
             "install_locks": [str(lock) for lock in self.locks.values()],
@@ -205,10 +210,14 @@ class Site(Host):
             case ["fuser", *_]:
                 self.on_fuser()
                 return self.fuser
+            case ["sync", *_]:
+                self.on_sync()
+                if not all(Path(place).exists() for place in argv[2:]):
+                    return subprocess.CompletedProcess(argv, 1, "", "error opening")
             case ["systemd-run", *_]:
                 self.on_job()
                 return self.job
-            case ["systemctl", "stop"]:
+            case ["systemctl", "stop"] if "wangcoin*" in argv:
                 self.on_stop()
             case ["systemctl", "daemon-reload"]:
                 self.on_reload()
@@ -255,6 +264,12 @@ class Site(Host):
             return super().hold(where, **{"boot": paths.boot_id} | more)
         finally:
             self.paths = paths
+
+    def claim(self, boot: str):
+        """Of a service whose GPU work goes on when its own processes have ended."""
+        folder = Path(self.host["claims"])
+        folder.mkdir()
+        (folder / "service").write_text(f"{boot}\nhow to end it\n")
 
     def miner(self, running: bool):
         for path in ("", f"/{cards.miner_unit(2)}"):
@@ -384,14 +399,16 @@ def test_code(site):
     )
     link = site.at("usr/local/bin/wangcoin-status")
     assert os.readlink(link) == "/opt/wangcoin/bin/wangcoin-status"
-    assert names(link.parent) == "wangcoin-start wangcoin-status wangcoin-stop"
+    commands = sorted(path.name for path in (REPO / "src/bin").glob("wangcoin-*"))
+    assert names(link.parent).split() == commands
 
 
 def test_nothing_is_enabled_or_started(site):
     site.installer().install()
     assert not site.at("var/lib/wangcoin/enabled").exists()
-    assert [call[:2] for call in site.called("systemctl")] == [
-        ["systemctl", "daemon-reload"]
+    assert site.called("systemctl") == [
+        ["systemctl", "daemon-reload"],
+        ["systemctl", "try-restart", JOURNALD],  # only if it runs
     ]
 
 
@@ -505,6 +522,7 @@ def test_an_interrupted_update_is_not_current(installed, monkeypatch):
     "file",
     [
         "etc/systemd/system/.wangcoin.service.new",
+        "etc/systemd/.journald@" + "wangcoin.conf.new",
         "etc/systemd/system/wangcoin-miner@.service.d/.endpoints.conf.new",
         "etc/wangcoin/payout/.old.json.new",
         "opt/wangcoin/lib/.gputest.c.new",
@@ -602,8 +620,61 @@ def test_a_state_folder_that_is_a_link_is_refused(site, tmp_path):
 
 
 def test_a_placeholder_without_a_value(site):
-    (site.repo / "units/new.service").write_text("[Service]\nExecStart=@NEW@\n")
+    file = site.repo / "units/wangcoin-new.service"
+    file.write_text("[Service]\nExecStart=@NEW@\n")
     refuses(site.installer().install, "@NEW@")
+
+
+@pytest.mark.parametrize(
+    "name", ["ssh.service", "wangcoin.d.timer", "a wangcoin.slice"]
+)
+def test_a_unit_that_is_not_ours_by_its_name(site, name):
+    """It would replace one of the host's, and uninstall would not know it."""
+    (site.repo / f"units/{name}").write_text("[Unit]\n")
+    before = site.tree()
+    refuses(site.installer().install, name)
+    assert site.tree() == before
+
+
+def test_the_miners_journal(site):
+    """Its settings, where systemd looks for those of the name that the unit gives."""
+    site.installer().install()
+    unit = site.at("etc/systemd/system/wangcoin-miner@.service").read_text()
+    assert "\nLogNamespace=wangcoin\n" in unit
+    settings = (site.repo / "units/journald.conf").read_bytes()
+    assert site.at(JOURNAL).read_bytes() == settings and b"\n[Journal]\n" in settings
+    assert mode_of(site.at(JOURNAL)) == 0o644
+    seen = []
+    (site.repo / "units/journald.conf").write_text("[Journal]\nSystemMaxUse=9M\n")
+    assert check(site) == [f"differs: /{JOURNAL}"]
+    site.calls.clear()
+    site.on_reload = lambda: seen.append(site.at(JOURNAL).read_text())
+    site.installer().update()  # it reads them only at its start
+    assert "SystemMaxUse=9M" in seen[0]
+    assert site.called("systemctl")[-1] == ["systemctl", "try-restart", JOURNALD]
+
+
+def test_uninstall_ends_the_miners_journal(installed, monkeypatch):
+    """It would go on without miners, to forget in time what they wrote."""
+    ours = ["var/log/journal/0123.wangcoin", "run/log/journal/0123.wangcoin"]
+    ours += ["run/systemd/journal.wangcoin"]
+    others = ["var/log/journal/0123", "run/systemd/journal", "run/log/journal/0123.x"]
+    for folder in (*ours, *others):
+        installed.at(folder).mkdir(parents=True)
+        (installed.at(folder) / "system.journal").touch()
+    seen, run = [], installed.run
+
+    def stop(*argv, **more):
+        if [*argv[1:]] == ["stop", JOURNALS]:
+            seen.append([installed.at(folder).exists() for folder in ours])
+        return run(*argv, **more)
+
+    monkeypatch.setattr(install, "run", stop)
+    installed.installer().uninstall()
+    assert seen == [[True] * 3]
+    assert kept(installed) == []
+    for folder in others:
+        assert names(installed.at(folder)) == "system.journal"
 
 
 # --- when it refuses
@@ -641,6 +712,7 @@ IN_USE = {
     "a job of the old gpu-job": (lambda site: site.flock_process(-60), "77"),
     "a registration": (lambda site: site.hold(3, kind="sticky", target="x"), "card 3"),
     "a broken registration": (lambda site: site.hold(3).write_text(""), "card 3"),
+    "a GPU claim": (lambda site: site.claim(site.paths.boot_id), "claim"),
     "maintenance": (
         lambda site: site.hold("maintenance", kind="sticky", target="x"),
         "maintenance",
@@ -702,6 +774,11 @@ def test_install_refuses_beside_something_of_ours(site, cgroup):
 
 def test_a_newer_flock_is_no_obstacle(site):
     site.flock_process(60)
+    site.installer().install()
+
+
+def test_a_claim_from_before_the_boot_is_no_obstacle(site):
+    site.claim("99999999-2222-3333-4444-555555555555")
     site.installer().install()
 
 
@@ -1126,6 +1203,143 @@ def test_update_looks_again_before_it_replaces_anything(installed, monkeypatch):
     assert code.read_text() != "new\n"
 
 
+def test_update_keeps_the_user(installed):
+    """With another one, holds/ would change hands, and every GPU job be refused."""
+    installed.save_host(user="nobody")
+    before = installed.tree()
+    refuses(installed.installer().update, "nobody", "daemon")
+    assert installed.tree() == before and installed.calls == []
+
+
+@pytest.mark.parametrize("text", ["", "{}"])
+def test_update_mends_the_installed_host_file(installed, text):
+    installed.at("etc/wangcoin/host.json").write_text(text)
+    installed.installer().update()
+    assert check(installed) == []
+
+
+@pytest.mark.parametrize("text", [None, "", "{}"])
+def test_update_keeps_the_user_without_an_installed_host_file(installed, text):
+    file = installed.at("etc/wangcoin/host.json")
+    file.unlink() if text is None else file.write_text(text)
+    installed.at("var/lib/wangcoin/holds/maintenance").rmdir()
+    installed.owners["var/lib/wangcoin/holds/2"] = ("nobody", None)
+    before = installed.tree()
+    refuses(installed.installer().update, "daemon", "holds")
+    assert installed.tree() == before and installed.calls == []
+    shutil.rmtree(installed.at("var/lib/wangcoin/holds"))  # nobody can tell
+    refuses(installed.installer().update, "daemon", "holds")
+
+
+@pytest.mark.parametrize("folder", ["opt/wangcoin", "etc/wangcoin"])
+def test_update_mends_what_is_gone(installed, folder):
+    shutil.rmtree(installed.at(folder))
+    installed.installer().update()
+    assert check(installed) == []
+
+
+def test_a_command_never_replaces_a_folder(installed):
+    link = installed.at("usr/local/bin/wangcoin-stop")
+    link.unlink()
+    (link / "deep").mkdir(parents=True)
+    with pytest.raises(OSError, match="wangcoin-stop"):
+        installed.installer().update()
+    assert (link / "deep").exists()
+
+
+@pytest.mark.parametrize("folder", ["money", "state/residue", "holds"])
+def test_an_unfinished_installation_with_a_link(installed, tmp_path, folder):
+    (installed.state / "untried").touch()
+    path = installed.state / folder
+    path.rename(tmp_path / "elsewhere")
+    path.symlink_to(tmp_path / "elsewhere")
+    before = installed.tree()
+    refuses(installed.installer().install, "is not a folder")
+    assert installed.tree() == before
+
+
+@pytest.mark.parametrize("action", ["install", "uninstall"])
+@pytest.mark.parametrize("name", ["var/lib/wangcoin", KEPT])
+def test_nothing_behind_a_link_is_removed(installed, tmp_path, action, name):
+    """Somebody may have moved the folder to a larger disk, into one with other files."""
+    (installed.state / "untried").touch()
+    installed.state.rename(tmp_path / "elsewhere")
+    (tmp_path / "elsewhere/precious").touch()
+    installed.at(name).symlink_to(tmp_path / "elsewhere")
+    before = names(tmp_path / "elsewhere")
+    refuses(getattr(installed.installer(), action), "is a link")
+    assert names(tmp_path / "elsewhere") == before and installed.at(name).is_symlink()
+
+
+@pytest.mark.parametrize("name", ["old", "lib/old"])
+def test_a_link_goes_but_nothing_behind_it(installed, tmp_path, name):
+    (tmp_path / "elsewhere/deep").mkdir(parents=True)
+    files = [tmp_path / f"elsewhere/{file}" for file in ("a", "deep/b", ".c.new")]
+    for file in files:
+        file.touch()
+    link = installed.at(f"opt/wangcoin/{name}")
+    link.symlink_to(tmp_path / "elsewhere")
+    assert check(installed) == [f"not in the repository: /opt/wangcoin/{name}"]
+    installed.installer().update()
+    assert not link.is_symlink() and all(file.exists() for file in files)
+
+
+def test_what_a_link_in_place_of_our_folder_leads_to_is_not_looked_through(
+    installed, tmp_path
+):
+    opt, elsewhere = installed.at("opt/wangcoin"), tmp_path / "elsewhere"
+    opt.rename(elsewhere)
+    opt.symlink_to(elsewhere)
+    (elsewhere / "private").touch()
+    before = names(elsewhere)
+    assert check(installed) == ["/opt/wangcoin is a link"]
+    refuses(installed.installer().update, "is not a folder")
+    assert names(elsewhere) == before and opt.is_symlink()
+
+
+def test_a_drop_in_folder_that_is_a_link_is_refused(installed, tmp_path):
+    folder = installed.at("etc/systemd/system/wangcoin-miner@.service.d")
+    shutil.move(folder, tmp_path / "elsewhere")
+    folder.symlink_to(tmp_path / "elsewhere")
+    (tmp_path / "elsewhere/.other.new").touch()
+    refuses(installed.installer().update, "is not a folder")
+    assert names(tmp_path / "elsewhere") == ".other.new endpoints.conf"
+
+
+def test_a_power_cut_during_an_installation_or_update(site):
+    """The mark goes only once all is on the disk; before it is there, nothing goes."""
+    seen = []
+
+    def files() -> int:
+        """How many are installed."""
+        there = [path for path in site.root.rglob("*") if path.is_file()]
+        return len([path for path in there if "wangcoin.staging" not in str(path)])
+
+    def look():
+        marks = [site.state / name for name in ("untried", "updating")]
+        miners = [site.at(f"opt/wangcoin/miners/miner-1.0{x}") for x in (".sha256", "")]
+        there = [[path.exists() for path in paths] for paths in (marks, miners)]
+        seen.append((*there, files()))
+
+    site.on_sync = look
+    site.installer().install()
+    assert seen[1:] == [([True, False], [False, False], files() + 1)]
+    seen.clear()
+
+    site.real_profile("a")
+    site.gpu("0000:4e:00", uuid("e"), 4)
+    old = files()
+    site.installer().update()
+    mark, none = [False, True], [False, False]
+    # A miner only after its .sha256: `update` could not mend an empty one.
+    [_, *first, (*before, _), last] = seen
+    assert first == [(mark, none, old + 1)] and before == [mark, [True, False]]
+    assert last == (mark, [True, True], files() + 1)
+    places = ("opt", "etc/systemd/system", "usr/local/bin", "var/lib")
+    places = ["sync", "-f", *(str(site.at(place)) for place in places)]
+    assert site.called("sync")[3:] == [places] * 3
+
+
 def test_update_before_install(site):
     before = site.tree()
     refuses(site.installer().update, "not installed")
@@ -1264,6 +1478,7 @@ def test_uninstall(site):
         *look,
         f"fuser {' '.join(str(x) for x in sorted(site.at('dev').iterdir()))}",
         "systemctl reset-failed wangcoin*",
+        f"systemctl stop {JOURNALS}",
         "systemctl daemon-reload",
     ]
     refuses(site.installer().uninstall, "not installed")
@@ -1653,7 +1868,8 @@ def test_a_gpu_job_is_tried_as_the_user(site):
     site.installer().install()
     how = "--quiet --wait --pipe --collect --service-type=exec --unit=wangcoin-try"
     how += " --uid=daemon --property=RuntimeMaxSec=30 --property=KillSignal=SIGKILL"
-    assert site.calls[-1] == ["systemd-run", *how.split(" "), str(site.gpu_job), "true"]
+    job = ["systemd-run", *how.split(" "), str(site.gpu_job), "true"]
+    assert site.called("systemd-run") == [job]
 
 
 @pytest.fixture
@@ -1796,17 +2012,99 @@ def test_undoing_waits_for_the_locks(site):
     assert site.tree() == before
 
 
-def test_undoing_does_not_wait_forever(site, monkeypatch):
+HALF = ["half removed: run install or uninstall"]
+
+
+@pytest.fixture
+def others(site, monkeypatch):
+    """From the trial job on, somebody holds a lock that undoing it needs."""
     monkeypatch.setattr(install, "UNDO_LIMIT", 0.3)
-    site.job = REFUSED
+    lock = site.locks["maintenance"]
+    with contextlib.ExitStack() as held:
+        site.on_job = lambda: held.enter_context(site.locked(lock, shared=True))
+        yield held
+
+
+@pytest.mark.parametrize("then", ["install", "uninstall"])
+def test_undoing_does_not_wait_forever(site, others, then):
+    """Without the locks it only moves the folder away, so that GPU jobs run again."""
+    site.job, lock = REFUSED, str(site.locks["maintenance"])
+    why = ["refused: why", "GPU jobs run as before", lock, "run uninstall"]
+    refuses(site.installer().install, *why)
+    assert not site.state.exists() and (site.kept / "untried").exists()
+    assert check(site) == HALF
+    refuses(site.installer().update, "not installed")
+    refuses(site.installer().uninstall, lock)
+    others.close()
+    site.job, site.on_job = subprocess.CompletedProcess([], 0, "", ""), lambda: None
+    getattr(site.installer(), then)()
+    assert check(site) == ([] if then == "install" else ["not installed"])
+
+
+@pytest.mark.usefixtures("through_gpu_yield")
+def test_gpu_jobs_run_after_an_undo_without_the_locks(site, monkeypatch):
+    """The real gpu-yield, which cannot register a job here."""
+    monkeypatch.setattr(install, "UNDO_LIMIT", 0.3)
+    site.on_reload = lambda: (site.kept / "holds/2").chmod(0o555)
+    tries = install.Installer.try_a_job
     with contextlib.ExitStack() as others:
-        lock = site.locks["maintenance"]
-        site.on_job = lambda: others.enter_context(site.locked(lock, shared=True))
-        refuses(site.installer().install, "refused: why", str(lock), "run uninstall")
+
+        def trying(installer):
+            others.enter_context(held(site, "transcription"))
+            tries(installer)
+
+        monkeypatch.setattr(install.Installer, "try_a_job", trying)
+        refuses(site.installer().install, "card 2: cannot register", "run uninstall")
+        assert REAL_RUN(site.gpu_job, "true").returncode == 0
+
+
+@pytest.mark.parametrize("why", ["enabled", "miner"])
+def test_no_folder_is_moved_from_under_a_miner(site, others, why):
+    """Nobody can start one in an untried installation. But if one is there, GPU jobs
+    have to find it."""
+    job, site.job = site.on_job, REFUSED
+
+    def started():
+        job()
+        (site.state / "enabled").touch() if why == "enabled" else site.miner(True)
+
+    site.on_job = started
+    command = f"'wangcoin-stop && mv -T {site.state} {site.kept}'"
+    command = f"sudo flock -n {site.at('opt')} sh -c {command}"  # as wangcoin-start
+    refuses(site.installer().install, "refused: why", "undone", command)
     whole(site, site.state)
-    refuses(site.installer().update, "unfinished")
-    site.installer().uninstall()
-    assert kept(site) == []
+
+
+def test_an_interrupt_while_undoing_waits(site, others, monkeypatch):
+    """It takes a while and says nothing, so somebody may well press Ctrl-C."""
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    site.job = REFUSED
+    monkeypatch.setattr(time, "sleep", interrupt)
+    why = ["refused: why", "KeyboardInterrupt", "GPU jobs run as before"]
+    refuses(site.installer().install, *why)
+    assert not site.state.exists()
+
+
+@pytest.mark.parametrize("name", IN_USE)
+def test_uninstall_moves_an_untried_installation_away(installed, name):
+    """It is of an `install` that was killed, and maybe no GPU job runs beside it."""
+    (installed.state / "untried").touch()
+    use, why = IN_USE[name]
+    use(installed)
+    refuses(installed.installer().uninstall, why, "GPU jobs run as before")
+    assert check(installed) == HALF
+
+
+def test_uninstall_without_the_locks_can_be_repeated(installed):
+    (installed.state / "untried").touch()
+    with held(installed, "run"):
+        lock = str(installed.locks["run"])
+        refuses(installed.installer().uninstall, lock, "GPU jobs run as before")
+    installed.installer().uninstall()
+    assert kept(installed) == []
 
 
 # --- stopped after each step
@@ -2073,6 +2371,17 @@ def test_run(tmp_path):
     refuses(lambda: install.must("sh", "-c", "echo why >&2; exit 1"), "why")
 
 
+def test_a_command_that_cannot_be_killed(monkeypatch):
+    """The kernel does not end a process that waits in it for a disk or a driver."""
+    killed, begin = [], time.monotonic()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "killpg", lambda pid, _: killed.append(pid))
+        patch.setattr(install, "KILL_LIMIT", 0.2)
+        refuses(lambda: install.run("sleep", 9, limit=0.1), "sleep", "cannot be ended")
+    assert time.monotonic() - begin < 3
+    os.killpg(killed[0], signal.SIGKILL)
+
+
 def test_chown(tmp_path, monkeypatch):
     given = []
     monkeypatch.setattr(os, "chown", lambda *args, **more: given.append((args, more)))
@@ -2122,6 +2431,92 @@ def test_the_command(site):
             assert mode_of(site.at("var/lib/wangcoin")) == 0o755
     # nothing new, as it would belong to root
     assert names(site.repo / "src/wangcoin/__pycache__") == "cards.cpython-312.pyc"
+
+
+@pytest.mark.parametrize("text", [None, "{", "{}", "a wrong path"])
+def test_uninstall_without_a_host_file_in_the_repository(site, text):
+    where = ("--local", site.local, "--root", site.root, "--no-systemd")
+    assert command(site, "install", *where).returncode == 0
+    file = site.local / "host.json"
+    if text == "a wrong path":
+        text = json.dumps(site.host | {"gpu_yield": "/"})
+    file.unlink() if text is None else file.write_text(text)
+    for action in ("update", "check", "install"):
+        done = command(site, action, *where)
+        assert done.returncode == 2 and "host.json" in done.stderr
+    done = command(site, "uninstall", *where)
+    assert done.returncode == 0 and "removed, except for" in done.stdout, done
+    assert "/etc/wangcoin/host.json" in done.stderr
+    assert kept(site) == []
+    done = command(site, "uninstall", *where)  # and now there is none at all
+    assert done.returncode == 2 and "host.json" in done.stderr
+    assert "/etc/wangcoin" not in done.stderr
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [{"gpu_yield": "/no/gpu-yield"}]
+    + [{"install_locks": [x]} for x in ("/no/lock", "/no/gpu-admission.lock", "/tmp")]
+    + [{"install_locks": ["/proc/gpu-admission.lock"]}]  # where none can be made
+    + [{"install_locks": ["/etc/hostname/gpu-admission.lock"]}]
+    + [{"claims": "/no/folder/claims"}, {"claims": "/etc/hostname"}],
+    ids=str,
+)
+def test_uninstall_with_wrong_names_in_the_repository(site, wrong):
+    where = ("--local", site.local, "--root", site.root, "--no-systemd")
+    assert command(site, "install", *where).returncode == 0
+    right = site.host.copy()
+    site.save_host(**wrong)
+    etc = site.at("etc/wangcoin/host.json")
+    etc.write_text(json.dumps(site.host))  # with both wrong, it switches mining off
+    (site.state / "enabled").touch()
+    done = command(site, "uninstall", *where)
+    assert done.returncode == 2 and "Mining is switched off" in done.stderr
+    etc.write_text(json.dumps(right))
+    done = command(site, "uninstall", *where)
+    assert done.returncode == 0 and "/etc/wangcoin/host.json" in done.stderr
+    assert kept(site) == []
+
+
+def test_uninstall_by_the_installed_host_file_makes_its_admission_lock(site):
+    where = ("--local", site.local, "--root", site.root, "--no-systemd")
+    lock = site.locks["admission"].with_name("gpu-admission.lock")
+    site.save_host(install_locks=[*site.host["install_locks"][:-1], str(lock)])
+    assert command(site, "install", *where).returncode == 0
+    lock.unlink()
+    site.save_host(install_locks=["/no/lock"])
+    done = command(site, "uninstall", *where)
+    assert done.returncode == 0 and "/etc/wangcoin/host.json" in done.stderr
+    assert lock.exists()
+
+
+@pytest.mark.parametrize("what", ["miner-1.0", "miner-1.0.sha256"])
+def test_an_installed_miner_that_is_a_link_is_not_trusted(site, tmp_path, what):
+    site.real_profile()
+    site.installer().install()
+    there = site.at(f"opt/wangcoin/miners/{what}")
+    there.rename(tmp_path / "moved")
+    there.symlink_to(tmp_path / "moved")
+    refuses(site.installer().update, "is a link")
+    assert (tmp_path / "moved").exists()
+
+
+def test_uninstall_makes_a_missing_admission_lock(site):
+    where = ("--local", site.local, "--root", site.root, "--no-systemd")
+    lock = site.locks["admission"].with_name("gpu-admission.lock")
+    site.save_host(install_locks=[*site.host["install_locks"][:-1], str(lock)])
+    assert command(site, "install", *where).returncode == 0
+    lock.unlink()
+    done = command(site, "uninstall", *where)
+    assert (done.returncode, done.stderr) == (0, "") and lock.exists()
+
+
+def test_check_after_a_killed_uninstall(site):
+    where = ("--local", site.local, "--root", site.root, "--no-systemd")
+    command(site, "install", *where)
+    site.state.rename(site.kept)
+    done = command(site, "check", *where)
+    assert (done.returncode, done.stdout.splitlines()) == (2, HALF)
 
 
 def test_the_command_sees_a_process_that_has_a_gpu_open(site):

@@ -4,7 +4,6 @@
 [Unit]
 Description=wangcoin miner on card %i
 ConditionPathExists=/var/lib/wangcoin/enabled
-ConditionPathExists=/run/wangcoin/permit/%i
 BindsTo=wangcoin.service wangcoin-net@%i.service
 After=wangcoin.service wangcoin-net@%i.service
 JoinsNamespaceOf=wangcoin-net@%i.service
@@ -29,6 +28,8 @@ BindReadOnlyPaths=/usr/bin/flock /usr/bin/dash:/bin/sh /usr/lib64:/lib64
 BindReadOnlyPaths=/usr/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu
 BindReadOnlyPaths=/etc/ssl/certs /usr/share/ca-certificates /opt/wangcoin /opt/wangcoin/etc/hosts:/etc/hosts
 BindReadOnlyPaths=/var/lib/wangcoin/cards/%i:/card.lock /var/lib/wangcoin/holds/%i:/holds
+# Without a permit the start fails here, with status 226. A condition would skip it instead,
+# and a skipped start can leave the network of the last run behind: no miner starts in it.
 BindReadOnlyPaths=/var/lib/wangcoin/state/residue:/residue /run/wangcoin/permit/%i:/permit
 BindPaths=/dev/nvidia%i /dev/nvidiactl /dev/nvidia-uvm
 TemporaryFileSystem=/tmp:size=512M,mode=1777 /dev/shm:size=64M,mode=1777
@@ -57,5 +58,10 @@ UMask=0077
 MemoryMax=8G
 MemorySwapMax=0
 TasksMax=512
+# The first to go when the host's memory runs out, before anybody's work.
+OOMScoreAdjust=1000
+IOSchedulingClass=idle
+# A journal of their own (journald.conf): what they write takes no room from the host's.
+LogNamespace=wangcoin
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=200

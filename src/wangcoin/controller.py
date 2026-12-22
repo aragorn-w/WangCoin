@@ -56,6 +56,8 @@ PARTS = ("mining_s", "used_s", "held_idle_s", "idle_s")  # of an hour of a card
 TIMES = ("throttle_s", "starved_s")
 
 NOT_STARTED = 256  # no exit status: the service never ran
+# LogNamespace= makes the miners need these two.
+JOURNAL = [f"systemd-journald{kind}@{'wangcoin'}.socket" for kind in ("", "-varlink")]
 EVICTED = -9  # miners are stopped with SIGKILL; `launch` gives the other three
 REFUSED = {EVICTED, 75, 76, 77}
 BROKEN = {
@@ -538,6 +540,7 @@ class Controller:
             names += [miner_unit(n), self._net_unit(n), f"wangcoin-fwd-*@{n}.socket"]
         if not names:
             return {}
+        names += JOURNAL
         keys = "Id,ActiveState,Job,InvocationID,ExecMainCode,ExecMainStatus,Result"
         done = self._command("systemctl", "show", "-p", keys, *names)
         units = {}
@@ -576,7 +579,7 @@ class Controller:
             return 128 + status if unit["Result"] == "oom-kill" else -status
         # systemd forgets a unit that ended with 0, and one that never ran. If that is
         # because something it needs failed, that is still there as `failed`.
-        needs = (self._net_unit(minor), f"@{minor}.socket")
+        needs = (self._net_unit(minor), f"@{minor}.socket", *JOURNAL)
         failed = any(
             unit["ActiveState"] == "failed"
             for name, unit in units.items()

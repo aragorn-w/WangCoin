@@ -1,5 +1,6 @@
 """The unit files: systemd accepts them, and they keep what the sandbox depends on."""
 
+import configparser
 import re
 import subprocess
 from pathlib import Path
@@ -118,6 +119,44 @@ def test_the_miner_ends_for_good_and_with_its_controller():
     assert ("KillSignal", "SIGKILL") in miner
     assert "wangcoin.service" in words(MINER_UNIT, "BindsTo")
     assert "wangcoin.service" in words(MINER_UNIT, "After")
+
+
+def test_a_missing_permit_is_a_failed_start():
+    """And not one that is skipped, as it would be with a condition: after a restart of
+    the controller that left the card's network running, and nothing was mined there."""
+    values = [value for name, value in settings(MINER_UNIT) if "Condition" in name]
+    assert values == ["/var/lib/wangcoin/enabled"]
+    assert "/run/wangcoin/permit/%i:/permit" in words(MINER_UNIT, "BindReadOnlyPaths")
+
+
+def test_a_miner_is_the_first_to_go():
+    """When the host's memory runs out, and when others want the disk."""
+    miner = settings(MINER_UNIT)
+    assert ("OOMScoreAdjust", "1000") in miner
+    assert ("IOSchedulingClass", "idle") in miner
+    # Needs a scheduler that knows weights; IOSchedulingClass= works with more of them.
+    assert not [file for file in UNITS.iterdir() if words(file, "IOWeight")]
+
+
+def test_the_miners_have_a_journal_of_their_own():
+    """So whatever they write takes no room from the host's."""
+    named = {file.name: words(file, "LogNamespace") for file in UNITS.iterdir()}
+    assert {name: x for name, x in named.items() if x} == {
+        MINER_UNIT.name: ["wangcoin"]
+    }
+    config = configparser.ConfigParser()
+    config.optionxform = str
+    config.read_string((UNITS / "journald.conf").read_text())
+    assert {name: dict(config[name]) for name in config.sections()} == {
+        "Journal": {
+            "SystemMaxUse": "50M",
+            "RuntimeMaxUse": "16M",
+            "LineMax": "1K",
+            "MaxRetentionSec": "7day",
+            "MaxFileSec": "1day",
+            "ForwardToWall": "no",
+        }
+    }
 
 
 def test_both_ask_for_the_shared_namespaces():

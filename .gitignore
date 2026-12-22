@@ -9,6 +9,8 @@
 !/README.md
 /.gitignore/
 /README.md/
+!/ruff.toml
+/ruff.toml/
 !/research/
 /research/*
 !/research/*.md

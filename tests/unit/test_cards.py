@@ -163,7 +163,7 @@ PAUSED = "/user.slice/app.slice/wangcoin-pause-my-own.17.service"
 )
 def test_a_pause_is_nobodys_work(host, kind, target, pause):
     host.hold(0, kind, target)
-    assert [cards.is_nobodys(hold, None) for hold in cards.holds(host.paths, "0")] == [
+    assert [cards.is_nobodys(hold, set()) for hold in cards.holds(host.paths, "0")] == [
         pause
     ]
 
@@ -193,7 +193,7 @@ def test_nobodys_lock(host, held, paused):
             (proc / str(pid)).mkdir()
             (proc / f"{pid}/cgroup").write_bytes(f"0::{cgroup}\n".encode())
     (proc / "locks").write_text("\n".join(lines) + "\n")
-    assert cards.nobodys_lock(host.changed(locks=proc / "locks"), 2, None) is paused
+    assert cards.nobodys_lock(host.changed(locks=proc / "locks"), 2, set()) is paused
 
 
 OWN = "/user.slice/gpu-yield-81-ab12.scope"
@@ -206,36 +206,47 @@ OWN = "/user.slice/gpu-yield-81-ab12.scope"
         (f"{OWN}/deeper", True),
         (f"{OWN}x", False),
         ("/user.slice/gpu-yield-82-cd34.scope", False),
-        ("/user.slice/session-3.scope", False),
+        ("/user.slice", False),
     ],
 )
-def test_the_job_that_asks(host, cgroup, ours):
-    """Its own registration and its own lock."""
+def test_the_lock_of_the_job_that_asks(host, cgroup, ours):
     proc = host.root / "proc-of-the-test"
-    (proc / "self").mkdir(parents=True)
-    (proc / "100").mkdir()
-    (proc / "self/cgroup").write_text(f"0::{OWN}/some/child\n")
+    (proc / "100").mkdir(parents=True)
     (proc / "100/cgroup").write_text(f"0::{cgroup}\n")
     at = (host.paths.state / "cards/2").stat()
     place = f"{os.major(at.st_dev):02x}:{os.minor(at.st_dev):02x}:{at.st_ino}"
     (proc / "locks").write_text(f"1: FLOCK  ADVISORY  READ 100 {place} 0 EOF\n")
     p = host.changed(locks=proc / "locks")
-    assert cards.own_job(p) == OWN
-    assert cards.nobodys_lock(p, 2, OWN) is ours
-    assert not cards.nobodys_lock(p, 2, None)
-    host.hold(0, target=cgroup)
-    (hold,) = cards.holds(p, "0")
-    assert cards.is_nobodys(hold, OWN) is (cgroup == OWN)
+    assert cards.nobodys_lock(p, 2, {OWN}) is ours
+    assert not cards.nobodys_lock(p, 2, set())
 
 
-def test_who_asks_is_no_gpu_job(host):
+@pytest.mark.parametrize(
+    "me, own",
+    [
+        (f"0::{OWN}\n", [OWN]),
+        (f"0::{OWN}/some/child\n", [OWN]),
+        ("0::/system.slice/my-queue.service\n", ["/system.slice/my-queue.service"]),
+        ("0::/user.slice/session-3.scope\n", []),
+        ("0::/\n", []),
+        ("0::/\udcff.scope\n", []),
+        (None, []),
+    ],
+)
+def test_the_jobs_that_ask(host, me, own):
+    """gpu-yield registers a scope of its own, or the unit that was made for the job."""
     proc = host.root / "proc-of-the-test"
     (proc / "self").mkdir(parents=True)
+    if me:
+        (proc / "self/cgroup").write_bytes(me.encode(errors="surrogateescape"))
+    host.hold(0, target=OWN)
+    host.hold(0, target="/system.slice/my-queue.service")
+    host.hold(0, "sticky", "wolf")
     p = host.changed(locks=proc / "locks")
-    assert cards.own_job(p) is None
-    for cgroup in (b"0::/user.slice/session-3.scope\n", b"0::/\xff.scope\n", b""):
-        (proc / "self/cgroup").write_bytes(cgroup)
-        assert cards.own_job(p) is None
+    found = cards.holds(p, "0")
+    assert cards.own_jobs(p, found) == set(own)
+    nobodys = [hold.target for hold in found if cards.is_nobodys(hold, set(own))]
+    assert nobodys == own
 
 
 def test_nobodys_lock_beside_a_process_with_an_odd_name(host):
@@ -245,20 +256,20 @@ def test_nobodys_lock_beside_a_process_with_an_odd_name(host):
     at = (host.paths.state / "cards/2").stat()
     place = f"{os.major(at.st_dev):02x}:{os.minor(at.st_dev):02x}:{at.st_ino}"
     (proc / "locks").write_text(f"1: FLOCK  ADVISORY  READ 100 {place} 0 EOF\n")
-    assert not cards.nobodys_lock(host.changed(locks=proc / "locks"), 2, None)
+    assert not cards.nobodys_lock(host.changed(locks=proc / "locks"), 2, set())
 
 
 def test_nobodys_lock_when_nobody_can_tell(host):
-    assert not cards.nobodys_lock(host.changed(locks=host.root / "none"), 2, None)
+    assert not cards.nobodys_lock(host.changed(locks=host.root / "none"), 2, set())
     (host.paths.state / "cards/2").unlink()
-    assert not cards.nobodys_lock(host.paths, 2, None)
+    assert not cards.nobodys_lock(host.paths, 2, set())
 
 
 def test_nobodys_lock_with_a_real_lock(host):
     p = host.changed(locks=Path("/proc/locks"))
-    assert not cards.nobodys_lock(p, 2, None)
+    assert not cards.nobodys_lock(p, 2, set())
     with host.locked(p.state / "cards/2", shared=True):  # by this test: no pause
-        assert not cards.nobodys_lock(p, 2, None)
+        assert not cards.nobodys_lock(p, 2, set())
 
 
 @pytest.mark.parametrize("data", [b"", b"\0" * 60, b"\xff\n"])

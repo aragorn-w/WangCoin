@@ -32,7 +32,7 @@ from wangcoin.cards import (
     lock_is_free,
     miner_unit,
     nobodys_lock,
-    own_job,
+    own_jobs,
     populated,
 )
 from wangcoin.controller import (
@@ -346,7 +346,6 @@ def users(p: Paths, claims: Path, now: float) -> dict[str, tuple[int, str | None
     that asks does not count, nor does a pause or the announcement of whisper-job's pause
     file: they keep others away, but use no card. Takes no lock of a card: a miner or the
     controller could meet it."""
-    own = own_job(p)
     present = (p.run / "permit").exists()  # as in read()
     status = _load(p.state / "state/status.json") if present else {}
     runs = present and abs(now - status.get("time", math.inf)) <= FRESH_S
@@ -362,8 +361,13 @@ def users(p: Paths, claims: Path, now: float) -> dict[str, tuple[int, str | None
             sample, why = _sample(p)
     cards = gpu_minors(p)  # after the sample: before it the driver may not know them
     held = {
-        where: [x for x in holds(p, where) if counts(p, x) and not is_nobodys(x, own)]
+        where: [hold for hold in holds(p, where) if counts(p, hold)]
         for where in (*map(str, cards.values()), "maintenance")
+    }
+    own = own_jobs(p, (hold for found in held.values() for hold in found))
+    held = {
+        where: [hold for hold in found if not is_nobodys(hold, own)]
+        for where, found in held.items()
     }
     # After the registrations: gpu-yield takes all of its locks before it writes one.
     locks = _locks(p)
@@ -572,7 +576,8 @@ def main(
         "1 and the reasons on standard error; with 64 if it was called wrongly; with 69 "
         "if wangcoin is not installed: then there are no miners, and nvidia-smi tells. A "
         "card is not free if there is any doubt. What the GPU job that asks has reserved "
-        "does not count, but its processes on the card do. A process that was started without gpu-job can take half a minute to be seen",
+        "does not count, but its processes on the card do. Nor does whisper-job's pause "
+        "file, which only announces work. A process that was started without gpu-job can take half a minute to be seen",
     )
     options.add_argument(
         "--list-free",

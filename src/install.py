@@ -448,13 +448,14 @@ class Installer:
         wanted = {self.opt / "bin/gputest", *self.commands()}
         wanted |= {self.root / path for path in self.files}
         wanted |= {self.opt / f"miners/{folder}" for folder in self.miners}
-        found = [path for path in self.our_units() if path.is_file()]
+        found = [x for x in self.our_units() if x.is_file() or x.is_symlink()]
         found += [self.root / DROP_IN, *self.our_links()]
         found.append(temporary(self.root / JOURNAL))
         for folder in ((self.root / DROP_IN).parent, self.etc):
             found += folder.rglob(".*.new")  # of a run that was killed
         for folder in self.opt.glob("*"):
-            if folder.is_symlink():  # what it leads to is not ours
+            # What a link leads to is not ours, and no file of ours is right here.
+            if folder.is_symlink() or not folder.is_dir():
                 found.append(folder)
                 continue
             deep = folder.name != "miners"
@@ -572,16 +573,18 @@ class Installer:
         with contextlib.suppress(FileNotFoundError):
             for place in sorted(os.listdir(paths.state / "holds")):
                 for hold in cards.holds(paths, place):
-                    # Under its other name gpu-yield can no longer release one. We have
-                    # all locks and have seen no claim and no open GPU.
-                    if hold.kind == "sticky" and paths is self.kept_paths:
+                    sticky = hold.kind == "sticky" and paths is self.kept_paths
+                    # In a folder of that name Wolf could not release its own. It has no
+                    # claim any more, or alone() would have refused.
+                    if sticky and hold.target == "wolf":
                         continue
                     if cards.counts(paths, hold):
                         what = f"card {place} is" if place.isdigit() else f"{place}:"
                         by = hold.label or f"an unreadable entry, {hold.path.name}"
-                        raise Refused(
-                            f"{what} still reserved by {by} (wangcoin-status)"
-                        )
+                        how = "wangcoin-status"
+                        if sticky:
+                            how = f"once that job has ended, delete {hold.path}"
+                        raise Refused(f"{what} still reserved by {by} ({how})")
 
     def refuse_unless_off(self, paths: cards.Paths) -> None:
         if os.path.lexists(paths.state / "enabled"):

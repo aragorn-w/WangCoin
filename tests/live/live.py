@@ -18,8 +18,10 @@ set another one for a run. But in no-scope, no-registration and unkillable gpu-y
 sends some, straight to the owner: those cases are skipped without --alerts.
 
 In the end comfy-edit stops the photo editor, which deletes all that is in it, and wolf
-and wolf-dead stop Wolf. Somebody may have begun to use them just before. They are skipped
-without --agreed, for which the users of both have to agree.
+and wolf-dead stop Wolf. Somebody may have begun to use them just before. install-race
+uninstalls wangcoin and installs it again: the miners' journal goes, and whatever somebody
+has added or changed by hand. All these are skipped without --agreed, for which the users
+of the two services and whoever looks after wangcoin have to agree.
 
 Each case prints PASS, FAIL or SKIP. The figures go to local/live-results/. After every
 case, and also after Ctrl-C, the host is put back as it was; if that fails the run ends.
@@ -68,6 +70,7 @@ from wangcoin.controller import read_decision  # noqa: E402
 LOCAL = REPO / "local"
 WORK = LOCAL / "live-work"
 OPT = Path("/opt/wangcoin")
+ETC_UNITS, ETC = Path("/etc/systemd/system"), Path("/etc/wangcoin")
 UNITS = Path("/run/systemd/system")  # what is in there is gone after a reboot
 IDLE = 20  # seconds unused after which the controller starts a miner in most cases
 AHEAD = 4 * 3600 - 60  # the controller takes no decision for longer
@@ -84,6 +87,7 @@ RULE = "/etc/polkit-1/rules.d/49-wangcoin.rules"
 SO_NETNS_COOKIE = (
     71  # from the kernel's asm-generic/socket.h; Python has no name for it
 )
+QUIET = ["/usr/bin/logger", "-t", "wangcoin-alert", "--"]  # wakes nobody
 MARK = "WANGCOIN_LIVE"  # in the environment of all that is started here
 CONTROLLER, MARKET = "wangcoin.service", "wangcoin-market.service"
 TIMER = "wangcoin-market.timer"
@@ -322,7 +326,7 @@ def running(cgroup: Path, n: int, name_of=name_of) -> list[int]:
 
 
 def miner_unit_text() -> str:
-    return (Path("/etc/systemd/system") / "wangcoin-miner@.service").read_text()
+    return (ETC_UNITS / "wangcoin-miner@.service").read_text()
 
 
 def own_address() -> str:
@@ -394,7 +398,7 @@ class Live:
         self.cards: dict[int, str] = {}  # minor -> UUID
         self.boot: dict = {}  # what `boot prepare` has noted
         self.alerts = False  # whether gpu-yield may send some to the owner
-        self.agreed = False  # whether the photo editor and Wolf may be stopped
+        self.agreed = False  # whether the cases with `agreed` may be run
         self.earlier = False  # whether this cleans up after a run that was killed
         self.copy: Job | None = None  # of an upgrade script
         self.look_at = 0.0
@@ -578,6 +582,11 @@ class Live:
             raise Refused("wangcoin is not installed")
         if odd := self.odd_cards():
             raise Refused(odd)
+        alert = json.loads((ETC / "host.json").read_text())["alert"]
+        if not self.alerts and alert != QUIET:
+            raise Refused(
+                f"`alert` in {ETC}/host.json may reach the owner: use {QUIET}"
+            )
         if root("test", "-e", RULE, ok=None).returncode:
             raise Refused(f"{RULE} is missing: without it no miner starts")
         if not (OPT / f"profiles/{self.profile}/argv").exists():
@@ -1203,7 +1212,7 @@ class Case(NamedTuple):
     idle: int = IDLE
     real: bool = False  # whether it makes sense with a real miner
     alerts: bool = False  # whether gpu-yield sends an alert to the owner in it
-    agreed: bool = False  # whether the users of a service have to agree
+    agreed: bool = False  # whether somebody has to agree: see above
 
 
 CASES: dict[str, Case] = {}
@@ -1486,6 +1495,8 @@ def whisper(live: Live) -> str:
         times.append(max(found))
         live.figures |= {"hold": holds, "seconds": times}
     said = f"hold: worst {max(holds):.2f} s; {ALLOC} GiB: {within(times, 2, 5)}"
+    if max(holds) > 1.5:  # else the real one could be refused, which alerts the owner
+        raise Failed(f"{said}; whisper-job allows only 2 s")
 
     before = live.mine()
     speech = WORK / "speech.wav"
@@ -1504,9 +1515,6 @@ def whisper(live: Live) -> str:
         raise Failed(f"whisper-job ended with {code}, {len(text)} characters: {why}")
     if left := [n for n, pids in before.items() if any(map(alive, pids))]:
         raise Failed(f"the miner on card {left[0]} was not stopped")
-    if max(holds) > 2:
-        need = int(max(holds)) + 1
-        raise Failed(f"{said}; whisper-job allows 2 s, it has to be {need} s")
     return f"{said}; the 2 s of whisper-job are enough"
 
 
@@ -2144,7 +2152,7 @@ def start_subtitles(live: Live) -> tuple[int, int]:
     with wave.open(str(tone), "wb") as file:
         file.setparams((1, 2, 16000, 0, "NONE", None))
         file.writeframes(bytes(2 * 16000))
-    env = {"SSH_ORIGINAL_COMMAND": "lang=en wait=0"}
+    env = {"SSH_ORIGINAL_COMMAND": "lang=en wait=60"}  # not about its two seconds
     with tone.open("rb") as file:
         job = Job(copy, env=env, stdin=file)
     return job.process.pid, worker_of(job, pid)
@@ -2244,11 +2252,32 @@ def installer(action: str, ok=(0,)):
 
 
 def uninstall(live: Live) -> None:
+    """Only what this repository is sure to install again as it was."""
+    ours = "wangcoin-miner@.service.d/endpoints.conf"
+    folders = [x for x in ETC_UNITS.glob("wangcoin*") if x.is_dir()]
+    found = [
+        x / name for x in (*folders, ETC, ETC / "payout") for name in os.listdir(x)
+    ]
+    known = (ETC_UNITS / ours, ETC / "host.json", ETC / "payout")
+    if others := [str(x) for x in found if x not in known]:
+        raise Skipped(f"uninstalling would delete {others[0]} for good")
+    if live.host["profiles"] != ["fake"]:
+        raise Skipped("real miners are installed, whose archives may be gone")
+    if not Path("/usr/bin/gcc").exists():
+        raise Skipped("gputest could not be built again: there is no gcc")
+    done = installer("check", ok=None)
+    if done.returncode:
+        raise Skipped(f"not what this repository installs: {done.stdout.strip()}")
     live.save(uninstalled=True)
     installer("uninstall")
 
 
-@case("install-race", "installing beside a job that has yet to open its GPU", 50)
+@case(
+    "install-race",
+    "installing beside a job that has yet to open its GPU",
+    50,
+    agreed=True,
+)
 def install_race(live: Live) -> str:
     card = max(live.cards)  # as in `late`
     program = shutil.copy(live.gputest, WORK / "gputest")  # `uninstall` removes it
@@ -2807,7 +2836,8 @@ def writer(file: str, lock: str) -> int:
 
 def holder(cgroup: str, gputest: str, n: str) -> int:
     """A job that uses its card and looks all the time whether a miner is there."""
-    job = subprocess.Popen([gputest, "alloc", "1"], stdout=subprocess.PIPE, text=True)
+    both = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+    job = subprocess.Popen([gputest, "alloc", "1"], text=True, **both)
     while job.poll() is None:
         if beside := running(Path(cgroup), int(n)):
             job.kill()
@@ -2875,7 +2905,7 @@ def why_not(live: Live, test: Case) -> str | None:
     if live.real and not test.real:
         return "only for the fake miner"
     if test.agreed and not live.agreed:
-        return "it stops what somebody may just have begun to use: give --agreed"
+        return "it ends or deletes what may be somebody's: give --agreed"
     if test.alerts and not live.alerts:
         return "gpu-yield sends the owner an alert in it: give --alerts"
     return live.nightly_near(test.longest * 60)

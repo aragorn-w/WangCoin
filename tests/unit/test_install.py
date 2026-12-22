@@ -1274,6 +1274,19 @@ def test_nothing_behind_a_link_is_removed(installed, tmp_path, action, name):
     assert names(tmp_path / "elsewhere") == before and installed.at(name).is_symlink()
 
 
+def test_check_names_a_file_in_our_folder_and_a_mask(installed):
+    installed.at("opt/wangcoin/notes.txt").write_text("x")
+    mask = installed.at("etc/systemd/system/wangcoin-old.service")
+    mask.symlink_to("/dev/null")
+    assert check(installed) == [
+        f"not in the repository: /{file}"
+        for file in (
+            "etc/systemd/system/wangcoin-old.service",
+            "opt/wangcoin/notes.txt",
+        )
+    ]
+
+
 @pytest.mark.parametrize("name", ["old", "lib/old"])
 def test_a_link_goes_but_nothing_behind_it(installed, tmp_path, name):
     (tmp_path / "elsewhere/deep").mkdir(parents=True)
@@ -1718,6 +1731,10 @@ def test_after_a_killed_uninstall(installed, monkeypatch, action):
         refuses(act, "sampler")
     hold = installed.hold(1, target=job)
     refuses(act, "card 1")
+    hold.unlink()
+    # maybe the only sign of a job whose launchers were killed
+    hold = installed.hold(1, kind="sticky", target="no-scope-7-ab")
+    refuses(act, "card 1", f"delete {hold}")
     hold.unlink()
     installed.hold(2, kind="sticky", target="wolf")  # nobody can release it any more
     del before[f"{KEPT}/enabled"]

@@ -4,10 +4,12 @@ Something that cannot be read never makes a card look free: such a registration
 counts, such a claim is live, such a lock is held.
 """
 
+import contextlib
 import fcntl
 import os
 import re
 import stat
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,7 +17,6 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NAME = "(?:cgroup|sticky)-([0-9a-f]{8})-[0-9]+-[0-9a-f]{8}"  # of a registration
 PAUSE = r"/(?:.*/)?wangcoin-pause-[a-z0-9-]+\.[0-9]+\.service"
-JOB = r"/(?:.*/)?gpu-yield-[^/]+\.scope"  # what gpu-yield makes for each GPU job  # the cgroup of a wangcoin-pause
 
 
 @dataclass(frozen=True)
@@ -162,25 +163,36 @@ def clean(p: Paths, where: str) -> list[Hold]:
     return rest
 
 
-def own_job(p: Paths) -> str | None:
-    """The cgroup of the GPU job that this process is a part of."""
-    try:
-        cgroup = (p.locks.parent / "self/cgroup").read_bytes().decode()
-    except (OSError, UnicodeError):
-        return None
-    found = re.fullmatch(rf"0::({JOB})(/.*)?\n", cgroup)
-    return found and found[1]
+def _cgroup(p: Paths, pid: str) -> str:
+    """The cgroup of a process, "" if nobody can tell."""
+    with contextlib.suppress(OSError, UnicodeError):
+        text = (p.locks.parent / pid / "cgroup").read_bytes().decode()
+        if text.startswith("0::/") and text.endswith("\n"):
+            return text[3:-1]
+    return ""
 
 
-def is_nobodys(h: Hold, own: str | None) -> bool:
+def _within(cgroup: str, others: Iterable[str]) -> bool:
+    return any(f"{cgroup}/".startswith(f"{other}/") for other in others)
+
+
+def own_jobs(p: Paths, found: Iterable[Hold]) -> set[str]:
+    """The cgroups in `found` that are registered for a GPU job of which this process is
+    a part."""
+    me = _cgroup(p, "self")
+    jobs = {hold.target for hold in found if hold.kind == "cgroup"}
+    return {job for job in jobs if _within(me, [job])}
+
+
+def is_nobodys(h: Hold, own: set[str]) -> bool:
     """Whether it is no work of somebody else: a pause only keeps miners away, and `own`
-    is the caller's own GPU job."""
+    are the caller's own GPU jobs."""
     if h.kind != "cgroup":
         return False
-    return h.target == own or bool(re.fullmatch(PAUSE, h.target))
+    return h.target in own or bool(re.fullmatch(PAUSE, h.target))
 
 
-def nobodys_lock(p: Paths, minor: int, own: str | None) -> bool:
+def nobodys_lock(p: Paths, minor: int, own: set[str]) -> bool:
     """Whether a card's lock is held, and by nothing but pauses and `own`."""
     try:
         at = os.stat(p.state / "cards" / str(minor))
@@ -191,12 +203,8 @@ def nobodys_lock(p: Paths, minor: int, own: str | None) -> bool:
     place = f"{os.major(at.st_dev):02x}:{os.minor(at.st_dev):02x}:{at.st_ino}"
     holders = re.findall(rf"(\w+) +(-?\d+) {place} ", text)
     for kind, pid in holders:
-        try:
-            cgroup = (p.locks.parent / pid / "cgroup").read_bytes().decode()
-        except (OSError, UnicodeError):
-            return False
-        ours = own and cgroup.startswith((f"0::{own}\n", f"0::{own}/"))
-        if kind != "READ" or not (ours or re.fullmatch(f"0::{PAUSE}\n", cgroup)):
+        cgroup = _cgroup(p, pid)
+        if kind != "READ" or not (_within(cgroup, own) or re.fullmatch(PAUSE, cgroup)):
             return False
     return bool(holders)
 

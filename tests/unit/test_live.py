@@ -239,6 +239,9 @@ def system(host, tmp_path, monkeypatch):
     # The clock begins at 8:16 AM, and the nightly upgrade was over at 4:06.
     (home / "last-complete").write_text(f"{FOUR} {FOUR + 400}\n")
     monkeypatch.setattr(live, "host_zone", lambda: UTC)
+    (tmp_path / "etc/payout").mkdir(parents=True)
+    (tmp_path / "etc/host.json").write_text(json.dumps({"alert": live.QUIET}))
+    monkeypatch.setattr(live, "ETC", tmp_path / "etc")
     opt = tmp_path / "opt"
     (opt / "profiles/fake").mkdir(parents=True)
     (opt / "profiles/fake/argv").touch()
@@ -394,6 +397,18 @@ def test_a_card_that_the_driver_does_not_list(system, capsys):
 def test_announced_gpu_work(system, capsys):
     (system.home / "pause").touch()
     assert "announced" in refused(system, capsys)
+
+
+def test_alerts_that_would_wake_the_owner(system, capsys, monkeypatch):
+    for command in (
+        '["/usr/bin/env", "host-alert"]',
+        '["/x/bin/host-alert", "x"]',
+        '["/usr/bin/logger", "--server", "x"]',
+    ):
+        (live.ETC / "host.json").write_text(f'{{"alert": {command}}}')
+        assert "may reach the owner" in refused(system, capsys, "evict-1")
+    patch_case(monkeypatch, "evict-1", lambda run: None)
+    assert live.main(["run", "--alerts", "evict-1"]) == 0
 
 
 def test_a_profile_that_is_not_installed(system, capsys):
@@ -1541,7 +1556,7 @@ def test_a_case_that_harms_somebody_needs_leave(system, monkeypatch):
         patch_case(monkeypatch, name, lambda run, name=name: ran.append(name))
     assert live.main(["all"]) == 0
     loud = {"no-scope", "no-registration", "unkillable"}
-    those = loud | {"comfy-edit", "wolf", "wolf-dead"}
+    those = loud | {"comfy-edit", "wolf", "wolf-dead", "install-race"}
     assert ran == [name for name in PLANNED if name not in those]
     skipped = {n for n, row in results(system).items() if row["result"] == "SKIP"}
     assert skipped == those and all(name in live.__doc__ for name in those)
@@ -2255,7 +2270,8 @@ def test_a_holder_sees_a_miner_beside_it(host, tmp_path, monkeypatch, beside, us
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-a")
     folder = host.cgroup("/wangcoin.slice/" + live.cards.miner_unit(1), beside)
     (folder / "cgroup.procs").write_text(f"{os.getpid()}\n" if beside else "")
-    text = f"#!/bin/sh\necho 'gputest: 1 visible, using {uses}'\nsleep 0.2\n"
+    # on standard error, as the real one
+    text = f"#!/bin/sh\necho 'gputest: 1 visible, using {uses}' >&2\nsleep 0.2\n"
     gputest = live.write(tmp_path / "gputest", text, 0o755)
     child = helper("_holder", host.paths.cgroup, gputest, 1)
     said = child.communicate()[0]
@@ -3092,6 +3108,45 @@ def test_a_case_with_cleanups_of_its_own_fails_if_one_does(system, monkeypatch, 
     monkeypatch.setattr(run, "cleanup", lambda: False)
     with pytest.raises(live.Failed, match="could not be undone"):
         live.CASES[name].test(run)
+
+
+@pytest.mark.parametrize(
+    "drop_in, profiles, why",
+    [
+        ("wangcoin-miner@.service.d/endpoints.conf", ["fake"], None),
+        ("wangcoin.service.d/mine.conf", ["fake"], "mine.conf for good"),
+        ("wangcoin.service.wants/x.service", ["fake"], "x.service for good"),
+        ("etc/payout/pearl.json", ["fake"], "pearl.json for good"),
+        ("etc/host.json.bak", ["fake"], "host.json.bak for good"),
+        (None, ["fake", "real"], "archives may be gone"),
+    ],
+)
+def test_nothing_is_uninstalled_that_may_not_come_back(
+    system, monkeypatch, tmp_path, drop_in, profiles, why
+):
+    monkeypatch.setattr(live, "ETC_UNITS", tmp_path)
+    if drop_in:
+        live.write(tmp_path / drop_in, "")
+    run = live.Live()
+    run.host["profiles"], did = profiles, []
+    said = SimpleNamespace(returncode=0, stdout="")
+
+    def installer(action, ok=(0,)):
+        did.append(action)
+        return said
+
+    monkeypatch.setattr(live, "installer", installer)
+    if why:
+        with pytest.raises(live.Skipped, match=why):
+            live.uninstall(run)
+        assert did == [] and "uninstalled" not in run.saved
+    else:
+        live.uninstall(run)
+        assert did == ["check", "uninstall"] and run.saved["uninstalled"]
+        said.returncode, said.stdout = 1, "differs: /opt/x\n"
+        with pytest.raises(live.Skipped, match="differs: /opt/x"):
+            live.uninstall(run)
+        assert did[2:] == ["check"]
 
 
 @pytest.mark.parametrize(

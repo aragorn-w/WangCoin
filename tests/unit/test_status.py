@@ -1039,14 +1039,16 @@ def test_free_during_a_pause(both, monkeypatch):
 def test_free_for_the_job_that_asks(both, monkeypatch):
     """What it has reserved for itself does not keep it away."""
     own, other = (f"/user.slice/gpu-yield-{n}-ab.scope" for n in (1, 2))
-    monkeypatch.setattr(status, "own_job", lambda p: own)
+    monkeypatch.setattr(
+        status, "own_jobs", lambda p, found: {own} & {x.target for x in found}
+    )
     for scope in (own, other):
         both.host.cgroup(scope, True)
     both.host.hold(1, target=own)
     both.host.hold(2, target=other)
     lock = both.p.state / "cards/1"
     monkeypatch.setattr(
-        status, "nobodys_lock", lambda p, minor, mine: (minor, mine) == (1, own)
+        status, "nobodys_lock", lambda p, minor, mine: (minor, mine) == (1, {own})
     )
     with both.host.locked(lock, shared=True):
         assert both.cards() == [0, 1, 3]

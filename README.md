@@ -7,6 +7,11 @@ and set aside for now.
 
 - `research/`: dated surveys. Prices and payouts in them are snapshots that go
   stale within days: re-check them before acting.
+- `src/`: the programs: the controller that decides when a card may be mined on,
+  the job that watches prices and payouts, the installer, a GPU test program.
+- `units/`: the systemd units that confine the miners.
+- `profiles/`: one file per coin, miner and pool that may be run.
+- `tests/`: unit tests, and the live tests for an installed host.
 
 This repository is public. Host-specific details (hostnames, GPU UUIDs, paths,
 network layout), wallet addresses, pool credentials and keys live only on the

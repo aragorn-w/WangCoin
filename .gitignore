@@ -13,12 +13,17 @@
 /research/*
 !/research/*.md
 /research/*/
+!/src/
+!/units/
+!/profiles/
+!/tests/
 
 # Secret and host-specific file types stay out everywhere, including inside
 # the allowed paths above (later rules win).
 local/
 secrets/
 state/
+__pycache__/
 .env
 .env.*
 *.env

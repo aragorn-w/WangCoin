@@ -46,6 +46,7 @@ def shown(**more) -> dict:
         "controller": True,
         "seen_s": 2,
         "cards": {0: card()},
+        "supplies": None,
         "maintenance": [],
         "rated": None,
         "benchmark_hs": None,
@@ -133,6 +134,29 @@ def test_the_rate_says_whose_it_is():
     assert found[2].endswith("and what the pool credited to old in 24 h:")
     assert lines()[2] == "mined since midnight UTC:"
     assert lines()[3] == "card 0  0.0 h"
+
+
+def supply(name="left", **more) -> dict:
+    return {"name": name, "watts": 1200, "load": 812, "cards": [0, 2], "why": None} | (
+        more
+    )
+
+
+def test_power_supplies():
+    why = "its sensor does not answer"
+    given = [supply(), supply("right", cards=[1], load=None, why=why)]
+    given.append(supply("third", cards=[], load=None))
+    assert lines(supplies=given)[1:4] == [
+        "power supply left (cards: 0, 2)  812 W of 1200 W",
+        "power supply right (cards: 1)  cannot be read, so no miner may run on its "
+        "cards: its sensor does not answer",
+        "power supply third (cards: none)  not read yet",
+    ]
+
+
+def test_nobody_watches_the_power():
+    assert lines(supplies=[])[1].startswith("nobody watches the power")
+    assert "power" not in status.render(shown(controller=False))
 
 
 def test_live_test_comes_first():
@@ -329,6 +353,14 @@ def test_what_the_controller_says(files):
     (files.p.state / "live-test").touch()
     (files.p.state / "enabled").unlink()
     assert files.read()["live_test"] and not files.read()["enabled"]
+
+
+def test_the_supplies_only_while_the_controller_reads_them(files):
+    file = files.state / "status.json"
+    files.json(file, json.loads(file.read_text()) | {"supplies": [supply()]})
+    assert files.read()["supplies"] == [supply()]
+    shutil.rmtree(files.p.run)
+    assert files.read()["supplies"] is None
 
 
 @pytest.mark.parametrize("age, runs", [(60, True), (61, False), (-61, False)])

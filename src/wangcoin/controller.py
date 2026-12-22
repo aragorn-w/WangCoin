@@ -7,6 +7,7 @@ service: when it ends or hangs, the miners end. So a tick that fails is not caug
 """
 
 import contextlib
+import glob
 import json
 import os
 import re
@@ -14,8 +15,11 @@ import socket
 import subprocess
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -43,6 +47,7 @@ BUDGET_S = 10  # once a tick has taken this long
 SAMPLER = Path(__file__).with_name("sampler.py")
 SAMPLER_S = 5
 ALERT_S, ALERT_RETRY_S = 20, 600
+LATE_S = 60  # from then on an alert says when it was raised
 LEFT_S = 600  # that a live test may be without a decision
 WOLF_S = 60  # that running miners go on after Wolf's claim, until it names its cards
 SLICE = "/wangcoin.slice"
@@ -91,6 +96,25 @@ XID_OF_PROGRAMS = {
     174,  # the program was killed (not yet in use)
 }
 
+# Power supplies. One high reading is enough to stop a miner, and also to keep one from
+# starting for the next twelve seconds. The average of those seconds would not do for a
+# start: a load that goes up and down would then start a miner and stop it again.
+READINGS = 4  # that a start goes by, one in every tick
+FAR = 1.15  # times the limit: all miners on that supply stop at once
+SETTLE_S = 8  # after a stop, until the next one: the readings are 3 to 6 s behind
+# Heat, in degrees Celsius. nvidia-smi says of the RTX 3090: the card tries to stay at 83,
+# and lowers its clocks from 93 by software and from 95 by hardware. So at 88 its cooler
+# is no longer enough, and there is some room left. Unused cards were seen at 41 to 52: one
+# that is still at 70 has not cooled down.
+HOT, COOLED = 88, 70
+# Reasons for lower clocks that mean heat, as nvml.h describes them: 0x20, by software,
+# for a GPU or a memory that is too hot; 0x40, by hardware, for "temperature being too
+# high". The RTX 3090 shows neither the temperature nor the limit of its memory, so
+# nobody can tell whether 0x20 works for its memory, too. 0x8 can also mean power.
+HEAT = 0x20 | 0x40
+# Time without lower clocks counts backwards: near the limit they go down and up again.
+HEAT_S = 120
+
 
 @dataclass
 class Card:
@@ -102,6 +126,12 @@ class Card:
     started_at: float = 0.0
     fails: int = 0  # in a row
     blocked_until: float = 0.0
+    halted: str = ""  # why its miner was stopped for power or heat, for status
+    # From the samples since its miner was started.
+    hot: int = 0  # in a row
+    slowed_s: float = 0.0  # time with lower clocks for heat, less that without
+    draws: deque = field(default_factory=lambda: deque(maxlen=READINGS))  # in watts
+    cooling: bool = False  # its last miner was stopped for heat
 
 
 @dataclass(frozen=True)
@@ -117,7 +147,7 @@ def step(
 ) -> str | None:
     """What to do with a card's miner: "start", "stop" or nothing."""
     if seen.used:
-        card.idle_since = None
+        card.idle_since, card.halted = None, ""
     elif card.idle_since is None:
         card.idle_since = now
     if card.running and seen.exit_code is not None:
@@ -135,6 +165,8 @@ def step(
     if now < card.blocked_until or now - card.idle_since < idle_s:
         return None
     card.running, card.asked_stop, card.started_at = True, False, now
+    card.halted, card.cooling, card.hot, card.slowed_s = "", False, 0, 0
+    card.draws.clear()
     return "start"
 
 
@@ -147,6 +179,44 @@ def _ended(card: Card, seen: Seen, now: float) -> None:
             if card.fails >= 3:
                 card.blocked_until = now + min(1800 * 2 ** (card.fails - 3), 14400)
     card.running = card.asked_stop = False
+
+
+@dataclass
+class Supply:
+    """A power supply, as in host.json."""
+
+    name: str
+    sensor: str  # a pattern that fits one file: the load in microwatts
+    watts: float
+    cards: list[str]  # UUIDs
+    reader: subprocess.Popen | None = None  # reads the sensor
+    killed: bool = False
+    loads: deque = field(default_factory=lambda: deque(maxlen=READINGS))  # in watts
+    fresh: bool = False  # the last one has come in this tick
+    misses: int = 0  # in a row
+    why: str = ""  # of the last one
+    stopped_at: float = float("-inf")
+    mined_at: float = float("-inf")  # when a miner was last seen on it
+
+    def __str__(self) -> str:
+        return f"power supply {self.name}"
+
+    def take(self, code: int, output: bytes) -> None:
+        """A reading: exit status and output of `cat`."""
+        try:
+            load = int(output) / 1e6
+        except ValueError:
+            load = 0
+        if code or load <= 0:
+            return self.miss("its sensor gives no number of watts")
+        self.loads.append(load)
+        self.fresh, self.misses = True, 0
+
+    def miss(self, why: str) -> None:
+        self.misses += 1
+        self.why = why
+        if self.misses >= 2:
+            self.loads.clear()
 
 
 @dataclass
@@ -377,6 +447,8 @@ class Controller:
         self.sampled_at = float("-inf")
         self.window: dict[int, set[int]] = {}  # miners' pids while the sampler runs
         self.sample, self.bad_samples, self.sample_why = None, 0, ""
+        self.good_at = float("-inf")  # when the last good one came in
+        self.supplies = [Supply(**given) for given in host["supplies"]]
         self.miner_pids: dict[int, set[int]] = {}
 
         # What a controller before this one left behind.
@@ -394,11 +466,17 @@ class Controller:
         written = _text(self.state / "hours.jsonl").splitlines()[-1:]
         if not self.hour or f'"hour": {self.hour["hour"]},' in "".join(written):
             self.hour = {"hour": self._this_hour(), "cards": {}}
+        # UUID -> since when that card could have earned and has not. Time without a controller
+        # does not count.
+        gap = max(0, wall() - old.get("time", wall()))
+        self.still = {uuid: at + gap for uuid, at in old.get("still", {}).items()}
+        self.zone = ZoneInfo(host["zone"]) if "zone" in host else None
         self.uses: dict[int, tuple] = {}  # what each card did since the last tick
         self.last_tick = clock()
 
         alerts = _load(self.state / "alerts.json")
-        self.queue: list[dict] = alerts.get("queue", [])
+        blank = {"time": wall()}  # an older version kept none
+        self.queue: list[dict] = [blank | entry for entry in alerts.get("queue", [])]
         self.sent: dict[str, float] = alerts.get("sent", {})
         self.retry_at: dict[str, float] = {}
         self.sending = None  # key, process, start
@@ -410,9 +488,13 @@ class Controller:
         self._send_alerts(now)
         self._check_numbers()  # before the next line reads them anew
         self._poll_sampler(now)
+        for supply in self.supplies:
+            self._read(supply)
         live = (self.p.state / "live-test").exists()
         idle_s = self._idle_time(live)
-        decision = self._decision(now, live)
+        decision = chosen = self._decision(now, live)
+        if not live and (bar := self._bar()):
+            decision = replace(decision, profile=None, why=bar)
         self._watch_live_test(now, live and not decision.valid)
         self.foreign |= self._foreign_permits()
         restart = self.foreign | self._restarts(decision)
@@ -423,6 +505,7 @@ class Controller:
         ended = {n: self._exit_code(n, units, inside[n]) for n in self.cards}
         facts = self._facts(inside)
         sampled = only_sampled(facts)
+        halts = self._guard_power(now) | self._guard_heat()
         stops, starts, found = set(self.foreign), {}, {}
         for minor, card in self.cards.items():
             code, unit = ended[minor], units.get(miner_unit(minor))
@@ -438,11 +521,18 @@ class Controller:
             if inside[minor] is None:
                 used = seen_used = "whether a miner runs there cannot be read"
             want, test = self._want(card, decision, driver)
+            halt = halts.get(minor)
+            hold = None if out or used else self._hold(card)
             if card.running and code is None:
-                may_start = want == self.runs[minor].permit and minor not in restart
+                may_start = (
+                    want == self.runs[minor].permit
+                    and minor not in restart
+                    and not halt
+                )
             else:
                 may_start = (
                     want is not None
+                    and not hold
                     and minor not in self.foreign
                     and unit is not None
                     and _settled(unit)
@@ -451,6 +541,8 @@ class Controller:
                 may_start = False  # nor may a start that systemd has only queued
             net_active = self._net_active(minor, units)
             seen = Seen(out or used, inside[minor], net_active, code)
+            if halt:  # the ten unused minutes begin again
+                card.halted, card.idle_since = halt, now
             fails = card.fails
             order = step(card, seen, now, may_start, idle_s if test is None else 0)
             if order == "start":
@@ -458,18 +550,18 @@ class Controller:
                 log(f"card {minor}: start `{want}`")
             elif order == "stop":
                 stops.add(minor)
-                why = seen.used or (f"for `{want}`" if want else decision.why)
+                why = seen.used or halt or (f"for `{want}`" if want else decision.why)
                 self._say(f"card {minor}", f"card {minor}: stop: {why}")
             if 3 <= card.fails != fails and code in BROKEN:
                 text = f"card {minor} does not mine: {card.fails} failures in a row, "
                 self.alert(f"broken-{minor}", f"{text}the last one: {BROKEN[code]}")
             self.used[card.uuid] = seen_used
-            found[minor] = (card, seen, bool(out), used, want)
+            found[minor] = (card, seen, bool(out), used, want, hold)
         self._remove_permits()
         self._stop(stops, now)
         self._start(starts)
         self._read_kernel_log(now)
-        self._write_status(found, decision, idle_s, live)
+        self._write_status(found, decision, chosen, idle_s, live)
         notify("WATCHDOG=1")
 
     # Cards, permits and units
@@ -615,6 +707,139 @@ class Controller:
                 self.cards[minor].running = False
             self._remove_permits()
 
+    # Power and heat
+
+    def _guard_power(self, now: float) -> dict[int, str]:
+        """The cards whose miner has to stop, and why."""
+        halts = {}
+        for supply in self.supplies:
+            mined = self._mined(supply)
+            if mined:
+                supply.mined_at = now
+            running = [card for card in mined if not card.asked_stop]
+            stop = []
+            if supply.misses >= 2:
+                why = f"{supply} cannot be read: {supply.why}"
+                minors = self._minors(supply)
+                cards = ", ".join(f"card {n}" for n in minors) or "no card"
+                self.alert(f"unread-{supply.name}", f"{why}. Not mined on: {cards}")
+                stop = running
+            elif supply.fresh and supply.loads[-1] > supply.watts:
+                load = supply.loads[-1]
+                why = f"{supply} was at {load:.0f} W of {supply.watts} W"
+                if load > FAR * supply.watts:
+                    stop = running
+                elif running and now - supply.stopped_at >= SETTLE_S:
+                    running.sort(key=lambda card: card.draws[-1] if card.draws else 0)
+                    stop = running[-1:]
+                if now - supply.mined_at >= SETTLE_S:
+                    text = f"{why}, and no miner runs on it: this is other work"
+                    self.alert(f"overload-{supply.name}", text)
+            if stop:
+                supply.stopped_at = now
+                halts |= dict.fromkeys((card.minor for card in stop), why)
+        return halts
+
+    def _read(self, supply: Supply) -> None:
+        """Looks at the process that reads the sensor, never waits for it, and starts the
+        next. The driver asks the supply over USB: that takes 2 ms, but it can hang."""
+        supply.fresh = False
+        if supply.reader:
+            code = supply.reader.poll()
+            if code is None:
+                supply.reader.kill()
+                supply.killed = True
+                supply.miss("its sensor does not answer")
+                return
+            if not supply.killed:
+                supply.take(code, supply.reader.stdout.read())
+            supply.reader.stdout.close()
+            supply.reader = None
+        files = glob.glob(supply.sensor)
+        if len(files) != 1:
+            supply.miss(f"{len(files)} files fit the name of its sensor")
+            return
+        supply.killed = False
+        supply.reader = self.popen(
+            ["/usr/bin/cat", files[0]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _minors(self, supply: Supply) -> list[int]:
+        return [n for n, card in self.cards.items() if card.uuid in supply.cards]
+
+    def _mined(self, supply: Supply) -> list[Card]:
+        cards = [self.cards[minor] for minor in self._minors(supply)]
+        return [card for card in cards if card.running]
+
+    def _watch_miners(self) -> None:
+        """Keeps from a new sample what the guards need."""
+        spent, self.good_at = self.started - self.good_at, self.started
+        for card in self.cards.values():
+            gpu = self.sample["gpus"].get(card.uuid)
+            if gpu and card.running:
+                card.draws.append(gpu["power"])
+                card.hot = card.hot + 1 if gpu["temp"] >= HOT else 0
+                more = min(spent, self.started - card.started_at)
+                if not gpu["throttle"] & HEAT:
+                    more = -more
+                card.slowed_s = max(0, card.slowed_s + more)
+
+    def _guard_heat(self) -> dict[int, str]:
+        """The cards whose miner has to stop, and why."""
+        halts = {}
+        for minor, card in self.cards.items():
+            if not card.running:
+                continue
+            if card.hot >= 2:
+                halts[minor] = f"it was at {HOT} C or more"
+            elif card.slowed_s >= HEAT_S:
+                halts[minor] = "heat has slowed it down for two minutes"
+            else:
+                continue
+            card.cooling = True
+            text = f"card {minor} is too hot to mine on: {halts[minor]}. It is tried "
+            text += f"again after ten minutes, if it is below {COOLED} C then"
+            self.alert(f"heat-{minor}", text)
+        return halts
+
+    def _hold(self, card: Card) -> str | None:
+        """Why no miner may start on an unused card at the moment. The card stays free
+        for everybody else."""
+        gpus = self.sample["gpus"]
+        temp = gpus[card.uuid]["temp"]
+        if card.cooling and temp >= COOLED:
+            return f"it is at {temp} C and has to cool down to below {COOLED} C"
+        if not self.supplies:
+            return None
+        found = [supply for supply in self.supplies if card.uuid in supply.cards]
+        if not found:
+            return "host.json does not say which power supply feeds it"
+        supply = found[0]
+        if supply.misses:  # one is enough here: the load below would be an older one
+            return f"{supply} cannot be read: {supply.why}"
+        if len(supply.loads) < READINGS:
+            return f"the load of {supply} is not known yet"
+        if self.bad_samples:  # the draws below are older than the load
+            return f"no GPU sample: {self.sample_why}"
+        # Every miner on it may still go up to the limit of its card. One that is getting
+        # ready draws little, so its lowest draw counts. In the first seconds none does: a
+        # sample can already show what the load does not show yet.
+        most = max(supply.loads) + gpus[card.uuid]["limit"]
+        for other in self._mined(supply):
+            if other.uuid not in gpus:
+                return f"the driver does not list card {other.minor}, but a miner runs"
+            draw = min(other.draws) if len(other.draws) == READINGS else 0
+            most += max(0, gpus[other.uuid]["limit"] - draw)
+        if most > supply.watts:
+            return (
+                f"{supply} has no room for its miner: it could come to {most:.0f} W of "
+                f"{supply.watts} W"
+            )
+        return None
+
     # What is on a card
 
     def _facts(self, inside: dict) -> Facts:
@@ -704,6 +929,7 @@ class Controller:
         if not good:
             return self._bad_sample(why or f"no answer, status {code}")
         self.sample, self.bad_samples = sample, 0
+        self._watch_miners()
         for minor, mine in self.window.items():
             gpu = sample["gpus"].get(self.cards[minor].uuid, {"pids": []})
             # A miner's child can start and end between two looks at its cgroup.
@@ -804,6 +1030,53 @@ class Controller:
                 self.alert(key, text)
         return decision
 
+    def _bar(self) -> str | None:
+        """Why nothing is mined after this boot, whatever the market job says."""
+        if self.held is not None and self.held == self._touched():
+            return "the host has restarted 3 times in a day; wangcoin-start goes on"
+        if "ready" in self.host:
+            file = Path(self.host["ready"])
+            # It is in /run, so in memory: reading it does not hang. A pipe could, or a
+            # link to another place.
+            said = _text(file) if file.is_file() and not file.is_symlink() else ""
+            if said.partition("\n")[0].strip() != self.p.boot_id:
+                return "the host's own check after its start has not passed"
+        return None
+
+    def _touched(self) -> int:
+        """When wangcoin-start was called last."""
+        with contextlib.suppress(FileNotFoundError):
+            return (self.p.state / "enabled").stat().st_mtime_ns
+        return 0
+
+    def _watch_standstill(self, cards: dict, chosen: Decision) -> None:
+        """One alert a day if cards could have earned for a day and have not, for whatever
+        reason: a miner that fails, samples that fail, a forgotten registration. `chosen`
+        is what the market job wants."""
+        now, late, still = self.wall(), [], {}
+        gpus = self.sample["gpus"] if self.sample and not self.bad_samples else {}
+        rows = [(card.uuid, n, cards[n]) for n, card in self.cards.items()]
+        nameless = {"doing": "", "why": "the driver does not say its UUID"}
+        rows += [(f"card {n}", n, nameless) for n in sorted(self.unknown)]
+        for name, minor, said in rows:
+            pids = set(gpus.get(name, {"pids": []})["pids"])
+            others = pids - self.miner_pids.get(minor, set())
+            wanted = chosen.profile and (chosen.cards is None or minor in chosen.cards)
+            # A miner that ends at once has never opened its GPU.
+            if others or (pids and said["doing"] == "mining") or not wanted:
+                continue
+            still[name] = min(now, self.still.get(name, now))
+            if now - still[name] >= DAY:
+                late.append(f"card {minor} ({said['why']})")
+        # Without a sample nobody can tell whether a card that is not here has gone.
+        if chosen.profile and chosen.cards != frozenset() and not gpus:
+            names = {name for name, *_ in rows}
+            still |= {x: at for x, at in self.still.items() if x not in names}
+        self.still = still
+        if late:
+            text = "not mined on for a day as it should be, and nobody else seen there"
+            self.alert("still", f"{text}: {', '.join(late)}")
+
     def _watch_live_test(self, now: float, idle: bool) -> None:
         """`idle`: there is one, but its decision has ended. The market job stays off
         because of it, and nothing else would say that mining stands still."""
@@ -873,7 +1146,7 @@ class Controller:
 
     # Reports
 
-    def _status(self, card, seen, out, used, want, decision, idle_s) -> dict:
+    def _status(self, card, seen, out, used, want, hold, decision, idle_s) -> dict:
         now, profile = self.started, None
         idle = 0 if card.idle_since is None else now - card.idle_since
         runs = card.running and not card.asked_stop  # with the permit it should have
@@ -900,15 +1173,24 @@ class Controller:
             why = f"failed {card.fails} times in a row, next try in {wait:.0f} min"
         elif idle < idle_s:
             why = f"unused for {idle:.0f} of {idle_s:.0f} s"
+            if card.halted:
+                why += f"; its miner was stopped: {card.halted}"
+        elif hold:
+            why = hold
         elif self.wolf_waits_since is not None:
             why = "Wolf is starting and has yet to register its cards"
         else:
             why = "the network of its last run is ending"
         self._note_use(card, "test" if profile == TEST_PROFILE else doing, used)
-        return {"doing": doing, "why": why, "idle_s": round(idle), "profile": profile}
+        gpu = {}
+        if self.sample and not self.bad_samples:
+            gpu = self.sample["gpus"].get(card.uuid, {})
+        said = {"doing": doing, "why": why, "idle_s": round(idle), "profile": profile}
+        return said | {key: gpu.get(key) for key in ("power", "temp", "throttle")}
 
-    def _write_status(self, found: dict, decision, idle_s, live: bool) -> None:
+    def _write_status(self, found: dict, decision, chosen, idle_s, live: bool) -> None:
         cards = {n: self._status(*what, decision, idle_s) for n, what in found.items()}
+        self._watch_standstill(cards, chosen)
         if not live:
             self.tests.clear()
         for minor, test in self.tests.items():
@@ -921,8 +1203,19 @@ class Controller:
             "time": self.wall(),
             "cards": {str(minor): card for minor, card in cards.items()},
             "used": {uuid: used or doubt for uuid, used in self.used.items()},
+            "supplies": [
+                {
+                    "name": supply.name,
+                    "watts": supply.watts,
+                    "load": round(supply.loads[-1]) if supply.loads else None,
+                    "cards": self._minors(supply),
+                    "why": supply.why if supply.misses >= 2 else None,
+                }
+                for supply in self.supplies
+            ],
             "hour": self.hour,
             "journal": self.journal,
+            "still": self.still,
         }
         _write(self.state / "status.json", json.dumps(content) + "\n")
 
@@ -974,17 +1267,27 @@ class Controller:
         self.hour = {"hour": self._this_hour(), "cards": {}}
 
     def _note_start(self) -> None:
-        """Alerts at the third start in a day that nobody asked for."""
+        """Alerts at the third start in a day that nobody asked for. Once the host itself
+        has restarted 3 times in a day, nothing is mined until wangcoin-start: maybe it is
+        mining that brings it down."""
         file = self.state / "starts.json"
-        starts = _load(file).get("starts", [])
-        enabled = self.p.state / "enabled"  # wangcoin-start touches it
-        touched = enabled.stat().st_mtime_ns if enabled.exists() else 0
+        old = _load(file)
+        starts, self.held = old.get("starts", []), old.get("held")
+        touched = self._touched()
         cause = [self.p.boot_id, touched]
-        planned = not starts or starts[-1]["cause"] != cause
-        now = self.wall()
-        starts = [start for start in starts if abs(now - start["time"]) < DAY]
-        starts.append({"time": now, "cause": cause, "planned": planned})
-        _write(file, json.dumps({"starts": starts}) + "\n")
+        before = starts[-1]["cause"] if starts else None
+        start = {"time": self.wall(), "cause": cause, "planned": before != cause}
+        start["rebooted"] = before is not None and before[0] != cause[0]
+        starts = [x for x in starts if abs(start["time"] - x["time"]) < DAY] + [start]
+        recent = [start for start in starts if start["cause"][1] == touched]
+        if sum(start.get("rebooted", False) for start in recent) >= 3:
+            self.held = touched
+            self.alert(
+                "boots",
+                "the host has restarted 3 times in a day. In case mining is the reason, "
+                "nothing is mined now; wangcoin-start goes on",
+            )
+        _write(file, json.dumps({"starts": starts, "held": self.held}) + "\n")
         if sum(not start["planned"] for start in starts) >= 3:
             self.alert(
                 "restarts",
@@ -1007,8 +1310,8 @@ class Controller:
         if any(entry["key"] == key for entry in self.queue):
             return
         self._say(f"alert {key}", f"alert: {text}")
-        if len(self.queue) < 20:
-            self.queue.append({"key": key, "text": text})
+        if len(self.queue) < 40:  # more than there are different ones in a night
+            self.queue.append({"key": key, "text": text, "time": self.wall()})
             self._save_alerts()
 
     def _save_alerts(self) -> None:
@@ -1028,19 +1331,37 @@ class Controller:
                 return
             self.sending = None
             self._sent(key, status == 0, now)
+        if self._is_quiet():
+            return
         for entry in self.queue:
             key = entry["key"]
             if now < self.retry_at.get(key, now):
                 continue
-            quiet = dict.fromkeys(("stdin", "stdout", "stderr"), subprocess.DEVNULL)
+            text = entry["text"]
+            if self.wall() - entry["time"] > LATE_S:
+                at = self._local(entry["time"])
+                text += f" (this was at {at:%-I:%M %p %Z on %A})"
+            silent = dict.fromkeys(("stdin", "stdout", "stderr"), subprocess.DEVNULL)
             try:
-                child = self.popen([*self.host["alert"], entry["text"]], **quiet)
+                child = self.popen([*self.host["alert"], text], **silent)
             except OSError as error:
                 self._say("host-alert", f"cannot send alerts: {error}")
                 self._sent(key, False, now)
             else:
                 self.sending = (key, child, now)
             return
+
+    def _is_quiet(self) -> bool:
+        """Whether alerts have to wait: `quiet` in host.json is from when to when."""
+        begin, end = self.host.get("quiet", ("", ""))
+        clock = f"{self._local(self.wall()):%H:%M}"
+        if begin <= end:
+            return begin <= clock < end
+        return clock >= begin or clock < end
+
+    def _local(self, when: float) -> datetime:
+        """In the time zone of `zone` in host.json, or else the host's."""
+        return datetime.fromtimestamp(when, UTC).astimezone(self.zone)
 
     def _sent(self, key: str, done: bool, now: float) -> None:
         if not done:

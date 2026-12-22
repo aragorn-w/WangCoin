@@ -142,6 +142,7 @@ class Site(Host):
             "alert": ["/bin/alert", "us"],
             "install_locks": [str(lock) for lock in self.locks.values()],
             "profiles": ["fake"],
+            "supplies": [],
         }
         self.save_host()
 
@@ -2660,6 +2661,161 @@ def test_what_the_controller_needs_from_the_host_file(site, name, value):
     del site.host[name]
     site.save_host()
     refuses(site.installer, "host.json", name)
+
+
+@pytest.fixture
+def supplies(site):
+    """Two power supplies, each with a sensor and two of the four cards."""
+    found = []
+    for name, letters in (("left", "ab"), ("right", "cd")):
+        folder = site.local / f"usb/{name}/hwmon4"
+        folder.mkdir(parents=True)
+        (folder / "power1_input").touch()
+        sensor = str(folder.parent / "hwmon*/power1_input")
+        cards = [uuid(letter) for letter in letters]
+        found.append({"name": name, "sensor": sensor, "watts": 1200, "cards": cards})
+    return found
+
+
+def test_supplies_and_quiet_hours(site, supplies):
+    site.save_host(supplies=supplies, quiet=["21:00", "07:00"])
+    site.installer().install()
+    assert site.installer().check() == []
+
+
+@pytest.mark.parametrize("action", ["install", "check"])
+def test_supplies_are_needed(site, action):
+    del site.host["supplies"]
+    site.save_host()
+    refuses(getattr(site.installer(), action), "host.json: supplies is missing")
+
+
+def test_uninstall_does_not_need_the_supplies(site):
+    site.installer().install()
+    site.host["supplies"] = "nonsense"
+    site.save_host(quiet=1)
+    site.installer().uninstall()
+    assert not site.state.exists()
+
+
+@pytest.mark.parametrize(
+    "key, good, bad",
+    [
+        ("zone", "Europe/Paris", ["Nowhere/Town", "", "../x", 1, None]),
+        ("ready", "/run/checked", ["", "/var/x", "/run", "/run/a/../../x", 1, None]),
+    ],
+)
+def test_the_zone_and_the_file_of_the_host_s_check(site, key, good, bad):
+    site.save_host(**{key: good})
+    site.installer().plan()
+    for value in bad:
+        site.save_host(**{key: value})
+        refuses(site.installer().plan, f"host.json: {key}")
+
+
+def test_a_link_to_a_folder_of_drop_ins_stays(installed, tmp_path):
+    """The maintainer may keep them elsewhere."""
+    link = installed.at("etc/systemd/system/wangcoin.service.d")
+    link.symlink_to(tmp_path)
+    broken = installed.at("etc/systemd/system/wangcoin-market.service.d")
+    broken.symlink_to(tmp_path / "gone")
+    assert check(installed) == []
+    installed.installer().update()
+    assert link.is_symlink() and broken.is_symlink()
+
+
+NO_SUPPLIES = [None, {}, "x", 1, [1], ["x"], [None], [[]]]
+
+
+@pytest.mark.parametrize("value", NO_SUPPLIES)
+def test_supplies_that_are_no_supplies(site, value):
+    site.save_host(supplies=value)
+    refuses(site.installer().plan, "host.json: supplies")
+
+
+NO_SUPPLY = [
+    *({"name": name} for name in ("", "a\nb", "right", 1, None)),
+    *(
+        {"sensor": sensor}
+        for sensor in ("", "power1_input", "/no/such/sensor", 1, None)
+    ),
+    *({"watts": watts} for watts in (0, -1, 99, 1.2, 1200.5, 1_200_000, "1200", True)),
+    {"watts": None},
+    *({"cards": cards} for cards in (None, 1, "", {}, "x", [1], [None], [[]])),
+    {"limit": 1},
+]
+
+
+@pytest.mark.parametrize("change", NO_SUPPLY)
+def test_a_supply_with_nonsense(site, supplies, change):
+    supplies[0] |= change
+    site.save_host(supplies=supplies)
+    refuses(site.installer().plan, "host.json: supplies")
+
+
+@pytest.mark.parametrize("key", ["name", "sensor", "watts", "cards"])
+def test_a_supply_without_a_key(site, supplies, key):
+    del supplies[1][key]
+    site.save_host(supplies=supplies)
+    refuses(site.installer().plan, "host.json: supplies")
+
+
+def test_a_sensor_that_fits_two_files(site, supplies):
+    supplies[0]["sensor"] = str(site.local / "usb/*/hwmon*/power1_input")
+    site.save_host(supplies=supplies)
+    refuses(site.installer().plan, "2 files")
+
+
+def test_a_sensor_of_heat(site, supplies):
+    """Nor a pattern that fits the right file now and could fit such a one later."""
+    file = Path(supplies[0]["sensor"].replace("*", "4"))
+    (file.parent / "temp1_input").touch()
+    for name in ("temp1_input", "p*1_input"):
+        supplies[0]["sensor"] = str(file.with_name(name))
+        site.save_host(supplies=supplies)
+        refuses(site.installer().plan, "a sensor")
+
+
+def test_a_sensor_that_is_a_folder_or_that_of_another_supply(site, supplies):
+    sensor = supplies[0]["sensor"]
+    folder = Path(sensor.replace("*", "4")).with_name("power2_input")
+    folder.mkdir()
+    supplies[0]["sensor"] = str(folder)
+    site.save_host(supplies=supplies)
+    refuses(site.installer().plan, "sensor")
+    supplies[0]["sensor"] = supplies[1]["sensor"].replace("hwmon*", "hwmon?")
+    site.save_host(supplies=supplies)
+    refuses(site.installer().plan, "same name or sensor")
+
+
+def test_every_card_is_in_one_supply(site, supplies):
+    supplies[0]["cards"] = [uuid("a")]
+    site.save_host(supplies=supplies)
+    refuses(site.installer().plan, f"{uuid('b')} is in 0")
+    supplies[0]["cards"] = [uuid(letter) for letter in "abd"]
+    site.save_host(supplies=supplies)
+    refuses(site.installer().plan, f"{uuid('d')} is in 2")
+    supplies[0]["cards"] = [uuid(letter) for letter in "abe"]
+    site.save_host(supplies=supplies)
+    refuses(site.installer().plan, uuid("e"), "does not list")
+
+
+def test_a_card_without_a_uuid_yet(site, supplies):
+    """After a boot, until something has opened the GPUs."""
+    site.save_host(supplies=supplies)
+    [file] = site.paths.gpus.glob("0000:0a:00.0/information")
+    file.write_text(file.read_text().replace(uuid("a"), "GPU-???"))
+    refuses(site.installer().plan, "nvidia-smi")
+
+
+NO_HOURS = [None, [], "21:00", ["21:00"], ["21:00", "7:00"], ["24:00", "07:00"]]
+NO_HOURS += [["07:00", "07:00"], ["21:00", "07:60"], [21, 7], ["21:00\n", "07:00"]]
+
+
+@pytest.mark.parametrize("value", NO_HOURS)
+def test_quiet_hours_that_are_none(site, value):
+    site.save_host(quiet=value)
+    refuses(site.installer().plan, "host.json: quiet")
 
 
 def test_the_admission_lock_is_made_if_it_is_missing(site):

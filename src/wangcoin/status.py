@@ -143,6 +143,7 @@ def read(p: Paths, profiles: Path, now: float) -> dict:
         "controller": runs,
         "seen_s": seen_s,
         "cards": cards,
+        "supplies": status.get("supplies") if runs else None,
         "maintenance": reserved("maintenance"),
         "rated": profile.get("name"),  # `hs` and the benchmark are of this profile
         "benchmark_hs": benchmark.get("hs"),
@@ -261,6 +262,9 @@ def render(data: dict) -> str:
         by = ", ".join(data["maintenance"])
         lines.append(f"all cards are reserved for maintenance: {by}")
     lines += [_card(minor, card) for minor, card in data["cards"].items()]
+    lines += [_supply(supply) for supply in data["supplies"] or ()]
+    if data["supplies"] == []:
+        lines.append("nobody watches the power supplies (`supplies` in host.json)")
 
     head = f"mined since midnight {data['zone']}"
     if data["rated"]:
@@ -288,6 +292,16 @@ def _card(minor: int, card: dict) -> str:
     if card["error"]:
         line += f" (to clear it: wangcoin-status --clear-error {minor})"
     return line
+
+
+def _supply(supply: dict) -> str:
+    text = "not read yet"
+    if supply["why"]:
+        text = f"cannot be read, so no miner may run on its cards: {supply['why']}"
+    elif supply["load"] is not None:
+        text = f"{supply['load']} W of {supply['watts']} W"
+    cards = ", ".join(map(str, supply["cards"])) or "none"
+    return f"power supply {supply['name']} (cards: {cards})  {text}"
 
 
 def _money(data: dict) -> list[str]:

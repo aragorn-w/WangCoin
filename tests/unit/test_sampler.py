@@ -9,7 +9,8 @@ from conftest import EARLIER_BOOT, uuid
 
 from wangcoin import sampler
 
-GPU = {"pids": [71, 72], "util": 99, "temp": 61, "power": 348.5, "throttle": 0x20}
+GPU = {"pids": [71, 72], "util": 99, "temp": 61, "power": 348.5, "limit": 390.0}
+GPU |= {"throttle": 0x20}
 
 
 class FakeNvml:
@@ -203,6 +204,7 @@ READS = [
     "nvmlDeviceGetUtilizationRates",
     "nvmlDeviceGetTemperatureV",
     "nvmlDeviceGetPowerUsage",
+    "nvmlDeviceGetEnforcedPowerLimit",
     "nvmlDeviceGetCurrentClocksEventReasons",
 ]
 
@@ -280,6 +282,7 @@ def lib(monkeypatch):
         nvmlDeviceGetUtilizationRates=fills(8, gpu=(99, 0), memory=(50, 1)),
         nvmlDeviceGetTemperatureV=temperature,
         nvmlDeviceGetPowerUsage=fills(4, value=(348_512, 21_040)),
+        nvmlDeviceGetEnforcedPowerLimit=fills(4, value=(390_000, 350_000)),
         nvmlDeviceGetCurrentClocksEventReasons=fills(8, value=(0x24, 0x1)),
         **{name: processes((), ()) for name in LISTS},
     )
@@ -321,7 +324,8 @@ def test_real_class_reads_every_gpu(host, lib):
     nvml = sampler.Nvml()
     assert lib.calls == []  # nothing is loaded before init()
     busy = GPU | {"pids": [5, 71, 72]}
-    idle = {"pids": [6, 90], "util": 0, "temp": 40, "power": 21.0, "throttle": 0}
+    idle = {"pids": [6, 90], "util": 0, "temp": 40, "power": 21.0, "limit": 350.0}
+    idle |= {"throttle": 0}
     assert sampler.sample(host.paths, nvml) == {
         "ok": True,
         "gpus": {uuid("a"): busy, uuid("b"): idle},

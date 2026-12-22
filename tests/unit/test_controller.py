@@ -17,13 +17,22 @@ from conftest import BOOT, EARLIER_BOOT, GPUS, uuid
 
 from wangcoin import controller
 from wangcoin.cards import Hold, miner_unit
-from wangcoin.controller import Card, Controller, Facts, Seen, step, used_reason
+from wangcoin.controller import (
+    READINGS,
+    Card,
+    Controller,
+    Facts,
+    Seen,
+    step,
+    used_reason,
+)
 
 LETTERS = {minor: letter for letter, minor in sorted(GPUS.values(), key=lambda g: g[1])}
 SLOTS = {minor: slot for slot, (_, minor) in GPUS.items()}
 SOURCE = Path(controller.__file__).parents[1]
 CARD_0, CARD_1 = uuid(LETTERS[0]), uuid(LETTERS[1])
 HOUR_START = 1_800_000_000 // 3600 * 3600  # a full hour of the wall clock
+DAY = 86400
 IDLE = Seen(None, False, False, None)
 PIPES = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
 
@@ -188,7 +197,7 @@ def test_a_shorter_idle_time_for_the_live_tests():
 
 def gpu(*pids, util=0, temp=40, throttle=0) -> dict:
     fields = {"util": util, "temp": temp, "power": 21.0, "throttle": throttle}
-    return {"pids": list(pids), **fields}
+    return {"pids": list(pids), "limit": 350.0, **fields}
 
 
 def facts(**changed) -> Facts:
@@ -372,7 +381,12 @@ class Machine:
             "claims": str(host.root / "claims"),
             "pause": str(host.root / "pause"),
             "alert": ["host-alert", "wangcoin"],
+            "supplies": [],
         }
+        self.base = {}  # supply -> its load in W without the cards
+        self.sensor = {}  # supply -> arguments for its next readers' Child
+        self.readers = []
+        self.draws = dict.fromkeys(LETTERS, 300.0)  # W, of a card with a miner
         self.controller = None
 
     # files
@@ -401,6 +415,32 @@ class Machine:
         file = self.state / "hours.jsonl"
         lines = file.read_text().splitlines() if file.exists() else []
         return [json.loads(line) for line in lines]
+
+    # power supplies
+
+    def supply(self, name, watts, *minors, base=100.0):
+        """One more supply in host.json, with its sensor as the kernel shows it."""
+        folder = self.host.root / f"usb/{name}/{name}:1.0/dev/hwmon/hwmon4"
+        folder.mkdir(parents=True)
+        (folder / "power1_input").touch()
+        entry = {"name": name, "watts": watts}
+        entry["sensor"] = str(folder.parents[3] / "*/*/hwmon/hwmon*/power1_input")
+        entry["cards"] = [uuid(LETTERS[minor]) for minor in minors]
+        self.settings["supplies"].append(entry)
+        self.base[name] = base
+
+    def power(self, minor):
+        """What a card draws now."""
+        return self.draws[minor] if self.pids.get(minor) else 20.0
+
+    def load(self, name):
+        """What the sensor of a supply shows now."""
+        [entry] = [s for s in self.settings["supplies"] if s["name"] == name]
+        on = [n for n, letter in LETTERS.items() if uuid(letter) in entry["cards"]]
+        return self.base[name] + sum(map(self.power, on))
+
+    def mined(self):
+        return [minor for minor in LETTERS if self.pids.get(minor)]
 
     # systemd
 
@@ -506,13 +546,26 @@ class Machine:
     def popen(self, argv, **_):
         if argv[0].endswith("sampler.py"):
             assert len(argv) == 1 and os.access(argv[0], os.X_OK)
-            out = {"ok": True, "gpus": self.gpus}
+            seen = dict(self.gpus)
+            for minor, letter in LETTERS.items():
+                if card := seen.get(uuid(letter)):
+                    card["power"] = self.power(minor)
+                    pids = [*card["pids"], *sorted(self.pids.get(minor, ()))]
+                    seen[uuid(letter)] = card | {"pids": pids}
+            out = {"ok": True, "gpus": seen}
             if self.refuses:
                 out = {"ok": False, "why": self.refuses}
             given = {"status": 3 if self.refuses else 0, "output": json.dumps(out)}
             child = Child(**{**given, **self.sampler})
             self.samplers.append(child)
             self.sampled_at.append(self.now)
+        elif argv[0] == "/usr/bin/cat":
+            [file] = argv[1:]
+            name = Path(file).parents[4].name
+            assert Path(file).is_file() and Path(file).name == "power1_input"
+            given = {"output": f"{self.load(name) * 1e6:.0f}\n"}
+            child = Child(**{**given, **self.sensor.get(name, {})})
+            self.readers.append(child)
         else:
             assert argv[:-1] == self.settings["alert"]
             child = Child(**self.alert)
@@ -1707,6 +1760,603 @@ def test_a_start_that_never_ran(m, what):
     assert len(m.sent) == 1 and "does not start" in m.sent[0][1]
 
 
+# Controller: power supplies
+
+
+def warmed_up(m):
+    """Starts the controller and lets ten idle minutes pass, tick by tick, and then the
+    time after which it knows what the first miners draw."""
+    m.begin()
+    m.tick(202 + READINGS + 1)
+    m.calls.clear()
+
+
+def ticks_until(m, what, limit=20) -> int:
+    for count in range(limit + 1):
+        if what():
+            return count
+        m.tick()
+    raise AssertionError(f"not within {limit} ticks: {m.calls}")
+
+
+def supply_of(m, name="left") -> dict:
+    return {s["name"]: s for s in m.status()["supplies"]}[name]
+
+
+def test_nobody_watches_the_power_with_an_empty_list(m):
+    m.until_mining()
+    assert m.readers == [] and m.status()["supplies"] == []
+
+
+def test_a_supply_is_read_in_every_tick(m):
+    m.supply("left", 1200, 0, 1, base=130)
+    m.supply("right", 1000, 2, 3)
+    m.begin()
+    assert supply_of(m)["load"] is None
+    m.tick(5)
+    assert len(m.readers) == 2 * 6
+    left, right = m.status()["supplies"]
+    assert left == {"name": "left", "watts": 1200, "load": 170, "cards": [0, 1]} | {
+        "why": None
+    }
+    assert right["load"] == 140 and right["cards"] == [2, 3]
+
+
+def test_a_load_over_the_limit_stops_the_miner_that_draws_most(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    m.draws = {0: 300, 1: 340, 2: 345, 3: 300}
+    warmed_up(m)
+    assert m.mined() == [0, 1, 2, 3]
+    m.base["left"] = 600  # 1240 in all: somebody's job on the processor
+    assert ticks_until(m, lambda: m.calls) == 2  # read in one tick, judged in the next
+    assert m.calls == ["stop 1: no permit"] and m.mined() == [0, 2, 3]
+    assert m.controller.cards[1].fails == 0
+    assert m.sent == []  # what it is for: nothing to report
+
+
+@pytest.mark.parametrize("before, now", [(340, 60), (60, 340)])
+def test_the_draw_of_now_decides(m, before, now):
+    m.supply("left", 1200, 0, 1)
+    m.draws = {0: before, 1: 300, 2: 0, 3: 0}
+    warmed_up(m)
+    m.draws[0] = now
+    m.tick(2)
+    m.base["left"] = 910 - now  # 1210
+    ticks_until(m, lambda: m.calls)
+    assert m.calls == [f"stop {int(now < 300)}: no permit"]
+
+
+def test_the_next_one_only_if_the_load_stays_too_high(m):
+    m.supply("left", 1200, 0, 1, 2)
+    m.draws = {0: 300, 1: 340, 2: 320}
+    warmed_up(m)
+    m.base["left"] = 360  # 1320
+    ticks_until(m, lambda: m.calls)
+    m.tick(20)
+    assert m.mined() == [0, 2]  # the first was enough
+    m.base["left"] = 600  # 1240 with the two that are left
+    ticks_until(m, lambda: len(m.calls) == 2)
+    m.base["left"] = 950  # 1290 with one
+    assert 3 <= ticks_until(m, lambda: len(m.calls) == 3) <= 6
+    assert [call[:6] for call in m.calls] == ["stop 1", "stop 2", "stop 0"]
+
+
+def test_a_stopped_miners_load_has_time_to_fall(m):
+    m.supply("left", 1200, 0, 1, 2)
+    warmed_up(m)
+    m.base["left"] = 400  # 1300
+    ticks_until(m, lambda: m.calls)
+    m.base["left"] += 300  # the card still draws that much
+    m.tick()
+    m.base["left"] -= 300
+    m.tick(20)
+    assert len(m.calls) == 1
+
+
+def test_one_high_reading_stops_one_miner(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.base["left"] = 650  # 1250 instead of 700
+    m.tick()
+    m.base["left"] = 100
+    m.tick(5)
+    assert len(m.calls) == 1 and len(m.mined()) == 1
+
+
+def test_a_reading_counts_once(m):
+    m.supply("left", 1200, 0, 1, 2)
+    warmed_up(m)
+    m.base["left"] = 400  # 1300
+    ticks_until(m, lambda: m.calls)
+    m.base["left"] += 300  # the card still draws that much
+    m.tick()
+    m.base["left"] -= 300
+    m.sensor["left"] = {"status": 1}  # the first one that would show the lower load
+    m.tick()
+    m.sensor.clear()
+    m.tick(20)
+    assert len(m.calls) == 1
+
+
+def test_a_load_that_goes_up_and_down_starts_nothing(m):
+    """On average there is room, but the next high reading would stop the miner."""
+    m.supply("left", 1000, 0)
+    m.begin()
+    for n in range(300):
+        m.base["left"] = 100 if n % 4 else 900
+        m.tick()
+    assert "left" in m.status(0)["why"] and 0 not in m.mined()
+    m.base["left"] = 100
+    m.tick(5)
+    assert 0 in m.mined()
+
+
+def test_far_above_the_limit_stops_all_miners_of_that_supply(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    m.base["left"] = 800  # 1400: more than 15 % too much
+    assert ticks_until(m, lambda: m.calls) == 2
+    assert m.calls == ["stop 0: no permit", "stop 1: no permit"]
+    assert m.mined() == [2, 3]
+
+
+def test_far_above_the_limit_right_after_a_stop(m):
+    m.supply("left", 1200, 0, 1, 2)
+    warmed_up(m)
+    m.base["left"] = 350  # 1250
+    ticks_until(m, lambda: m.calls)
+    m.base["left"] = 1000  # 1620 with the two that are left
+    m.tick(2)
+    assert m.mined() == []
+
+
+def test_a_supply_that_others_overload(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.base["left"] = 1190
+    m.tick(3)
+    assert m.mined() == [] and m.sent == []  # the last reading is from before that
+    m.tick(400)
+    [(_, text)] = m.sent
+    assert "left was at 1230 W of 1200 W" in text and "no miner" in text
+    assert "no room" in m.status(0)["why"] and m.status()["used"][CARD_0] is None
+
+
+def test_the_miners_own_load_is_not_that_of_others(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.base["left"] = 1190
+    m.tick(2)
+    m.base["left"] = 1140  # below the limit as soon as both miners have gone
+    m.tick(20)
+    assert m.mined() == [] and m.sent == []
+
+
+def test_miners_start_as_far_as_the_supply_allows(m):
+    # 100 W, 2 miners at 300 W and 2 unused cards at 20 W: 740 + 2 * 50 + 350
+    m.supply("left", 1190, 0, 1, 2, 3)
+    warmed_up(m)
+    assert m.mined() == [0, 1, 2]
+    # They draw 300 W, but may take up to 350 W: no room for the fourth, however long.
+    m.tick(300)
+    assert m.calls == [] and m.mined() == [0, 1, 2]
+    assert m.status(3)["doing"] == "waiting" and "left" in m.status(3)["why"]
+    assert "1520 W" in m.status(3)["why"]  # 1020 + 3 * 50 + 350
+    assert m.status()["used"][uuid(LETTERS[3])] is None
+    m.host.hold(0, "sticky", "wolf")  # somebody takes one of the others
+    m.tick(6)
+    assert m.mined() == [1, 2, 3]
+
+
+def test_the_draw_of_an_earlier_run_does_not_count(m):
+    m.supply("left", 900, 0, 1)
+    warmed_up(m)
+    m.tick(5)
+    assert m.mined() == [0, 1]
+    m.decide(None)
+    m.tick(READINGS + 2)  # the supply shows it, the next sample is still to come
+    assert m.mined() == [] and supply_of(m)["load"] == 140
+    m.base["left"] = 440  # 480 + 2 * 350: only one fits
+    m.tick(READINGS + 1)
+    m.decide()
+    m.tick(4)
+    assert m.mined() == [0]
+
+
+def test_no_start_right_after_a_failed_sample(m):
+    m.supply("left", 1200, 0, 1)
+    hold_file = m.host.hold(1, "sticky", "wolf")
+    warmed_up(m)
+    hold_file.unlink()
+    m.tick(199)
+    m.sampler = {"status": 1}
+    m.tick()
+    m.sampler = {}
+    m.tick()
+    assert m.mined() == [0] and "no GPU sample" in m.status(1)["why"]
+    m.tick()
+    assert m.mined() == [0, 1]
+
+
+def test_no_start_right_after_a_failed_reading(m):
+    m.supply("left", 1200, 0, 1)
+    hold_file = m.host.hold(1, "sticky", "wolf")
+    warmed_up(m)
+    hold_file.unlink()
+    m.tick(199)
+    m.sensor["left"] = {"status": 1}
+    m.tick()
+    m.sensor.clear()
+    m.tick()
+    assert m.mined() == [0] and "cannot be read" in m.status(1)["why"]
+    m.tick()
+    assert m.mined() == [0, 1]
+
+
+@pytest.mark.parametrize("watts, mined", [(1160, [0, 1]), (1159, [0])])
+def test_every_card_has_its_own_limit(m, watts, mined):
+    # 100 W, a miner at 300 W of 420 W and an unused card at 20 W, of 620 W
+    m.supply("left", watts, 0, 1)
+    m.gpus[CARD_0]["limit"], m.gpus[CARD_1]["limit"] = 420.0, 620.0
+    warmed_up(m)
+    assert m.mined() == mined
+
+
+def test_a_watt_too_few(m):
+    m.supply("left", 1189, 0, 1, 2, 3)
+    warmed_up(m)
+    assert m.mined() == [0, 1]
+
+
+def test_a_load_that_rises_while_the_next_card_waits(m):
+    """The card's sensor can show it before the supply's: they are not read at once."""
+    m.supply("left", 800, 0, 1, base=150)
+    m.draws[0] = 30  # its miner is still getting ready
+    warmed_up(m)
+    assert m.mined() == [0]  # 200 + 320 + 350 = 870 with the other one
+    m.draws[0], m.base["left"] = 340, 150 - 310
+    m.tick()
+    m.base["left"] = 150
+    for _ in range(10):
+        m.tick()
+        assert m.mined() == [0]
+
+
+def test_a_first_sample_that_is_ahead_of_the_load(m):
+    m.supply("left", 900, 0, 1, base=300)
+    m.begin()
+    ticks_until(m, lambda: m.mined() == [0], 210)  # 340 + 2 * 350 with the other one
+    m.base["left"] -= 280  # the supply does not show the miner's 280 W yet
+    m.tick()
+    m.base["left"] += 280
+    m.tick(20)
+    assert m.mined() == [0]
+
+
+def test_after_a_stop_for_power_the_ten_minutes_begin_anew(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.base["left"] = 650
+    ticks_until(m, lambda: m.calls)
+    m.base["left"] = 100
+    m.tick()
+    [minor] = {0, 1} - set(m.mined())
+    status = m.status(minor)
+    assert status["doing"] == "waiting" and status["why"].startswith("unused for 3 of")
+    assert "power supply left was at 1250 W of 1200 W" in status["why"]
+    assert m.status()["used"][uuid(LETTERS[minor])] is None  # it is free for others
+    m.tick(198)
+    assert len(m.mined()) == 1
+    m.tick(2)
+    assert m.mined() == [0, 1] and "1250" not in m.status(minor)["why"]
+
+
+def test_a_job_on_the_card_makes_the_stop_before_it_old(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.base["left"] = 1000
+    ticks_until(m, lambda: m.calls)
+    m.base["left"] = 100
+    hold_file = m.host.hold(0, "sticky", "wolf")
+    m.tick()
+    hold_file.unlink()
+    m.tick()
+    assert m.status(0)["why"] == "unused for 0 of 600 s"
+    assert "power supply left" in m.status(1)["why"]
+
+
+def test_no_start_before_the_supply_has_been_read_for_twelve_seconds(m):
+    m.supply("left", 1200, 0, 1, 2, 3)
+    m.sensor["left"] = {"status": 1}
+    m.begin()
+    m.tick(202)
+    assert m.calls == []
+    m.sensor.clear()
+    m.tick(READINGS)
+    assert m.calls == [] and "not known yet" in m.status(0)["why"]
+    m.tick()
+    assert m.mined() == [0, 1]
+
+
+BAD_SENSORS = [
+    {"status": 1, "output": ""},  # the supply does not answer the driver
+    {"output": ""},
+    {"output": "N/A\n"},
+    {"output": "0\n"},  # this host runs on it
+    {"output": "-5000000\n"},
+]
+
+
+@pytest.mark.parametrize("bad", BAD_SENSORS)
+def test_a_supply_that_cannot_be_read(m, bad):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    m.sensor["left"] = bad
+    m.tick(2)  # the first bad reading is in
+    assert m.calls == [] and supply_of(m)["why"] is None
+    m.tick()
+    assert m.calls == ["stop 0: no permit", "stop 1: no permit"]
+    assert supply_of(m)["load"] is None and supply_of(m)["why"]
+    m.tick(400)
+    assert m.mined() == [2, 3]
+    assert "left cannot be read" in m.status(0)["why"]
+    assert m.status()["used"][CARD_0] is None
+    [(_, text)] = m.sent
+    assert "left" in text and "card 0, card 1" in text
+    m.sensor.clear()
+    m.tick(6)
+    assert m.mined() == [0, 1, 2, 3]  # unused for long enough
+
+
+def test_one_reading_that_fails(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    for _ in range(5):
+        m.sensor["left"] = {"status": 1}
+        m.tick()
+        m.sensor.clear()
+        m.tick()
+    assert m.calls == [] and m.sent == []
+    m.base["left"] = 650  # nor does it hide a load that is too high
+    for _ in range(4):
+        m.sensor["left"] = {"status": 1}
+        m.tick()
+        m.sensor.clear()
+        m.tick()
+    assert len(m.calls) == 1
+
+
+@pytest.mark.parametrize("unkillable", [True, False])
+def test_a_supply_that_hangs(m, unkillable):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.watchdog.clear()
+    m.sensor["left"] = {"hangs": True, "unkillable": unkillable}
+    before, count = m.now, len(m.readers)
+    m.tick(5)
+    assert m.now == before + 15 and len(m.watchdog) == 5  # no tick has waited
+    assert m.readers[count].killed and m.mined() == []
+    assert len(m.sent) == 1
+    m.tick(20)
+    if unkillable:  # never two that hang
+        assert len(m.readers) == count + 1
+
+
+@pytest.mark.parametrize("folders", [0, 2])
+def test_a_sensor_that_is_not_one_file(m, folders):
+    m.supply("left", 1200, 0, 1)
+    sensor = m.settings["supplies"][0]["sensor"]
+    m.settings["supplies"][0]["sensor"] = sensor.replace("hwmon*", "no")
+    if folders:
+        other = m.host.root / "usb/left/left:1.0/dev/hwmon/hwmon9"
+        other.mkdir()
+        (other / "power1_input").touch()
+        m.settings["supplies"][0]["sensor"] = sensor
+    m.begin()
+    m.tick(203)
+    assert m.mined() == [] and f"{folders} files" in supply_of(m)["why"]
+
+
+def test_a_sensor_that_the_kernel_numbers_anew(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    folder = m.host.root / "usb/left/left:1.0/dev/hwmon"
+    (folder / "hwmon4").rename(folder / "hwmon6")
+    m.tick(5)
+    assert m.calls == [] and supply_of(m)["load"] == 700
+
+
+def test_no_start_beside_a_miner_whose_draw_nobody_knows(m):
+    m.supply("left", 900, 0, 1)
+    hold_file = m.host.hold(1, "sticky", "wolf")
+    warmed_up(m)
+    assert m.mined() == [0]
+    m.stuck.add(0)
+    del m.gpus[CARD_0]
+    hold_file.unlink()
+    m.tick(205)
+    assert m.mined() == [0] and "does not list card 0" in m.status(1)["why"]
+    m.populate(0)
+    m.miner(0)["ActiveState"] = "failed"
+    m.tick(2)
+    assert m.mined() == [1]
+
+
+def test_a_sensor_read_by_a_real_program(tmp_path):
+    (tmp_path / "power1_input").write_text("612000000\n")
+    supply = controller.Supply("left", str(tmp_path / "power?_input"), 1200, [])
+    reads = SimpleNamespace(popen=subprocess.Popen)
+    Controller._read(reads, supply)
+    assert supply.reader.wait() == 0
+    (tmp_path / "power1_input").unlink()
+    Controller._read(reads, supply)
+    assert list(supply.loads) == [612] and supply.fresh and supply.misses == 1
+
+
+def test_a_card_that_no_supply_names(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    assert m.mined() == [0, 1]
+    assert "does not say which power supply" in m.status(2)["why"]
+    assert m.status()["used"][uuid(LETTERS[2])] is None
+
+
+# Controller: heat
+
+
+def heat(m, minor, **more):
+    m.gpus[uuid(LETTERS[minor])] |= more
+
+
+def test_a_hot_card_loses_its_miner(m):
+    m.until_mining()
+    heat(m, 1, temp=88)
+    m.tick()  # this one starts the sampler
+    heat(m, 1, temp=87)
+    m.tick(3)
+    assert m.calls == []  # one sample is not enough
+    heat(m, 1, temp=88)
+    m.tick(2)
+    assert m.calls == []  # nor two with a cooler one in between
+    m.tick()
+    assert m.calls == ["stop 1: no permit"] and m.mined() == [0, 2, 3]
+    assert m.status()["used"][CARD_1] is None
+    m.tick()
+    assert "88 C" in m.status(1)["why"]
+    assert m.status()["used"][CARD_1] is None
+    assert m.controller.cards[1].fails == 0
+    [(_, text)] = m.sent
+    assert "card 1" in text and "88 C" in text
+
+
+def test_a_hot_card_has_to_cool_down(m):
+    m.until_mining()
+    heat(m, 1, temp=90)
+    ticks_until(m, lambda: m.calls)
+    heat(m, 1, temp=70)
+    m.tick(250)
+    assert len(m.calls) == 1 and "70 C" in m.status(1)["why"]
+    heat(m, 1, temp=69)
+    m.tick(2)
+    assert m.calls[1:] == ["start 1: mine fake"]
+
+
+def test_a_card_that_is_hot_again_when_the_ten_minutes_are_over(m):
+    m.until_mining()
+    heat(m, 1, temp=90)
+    ticks_until(m, lambda: m.calls)
+    heat(m, 1, temp=60)
+    m.tick(100)
+    heat(m, 1, temp=75)
+    m.tick(150)
+    assert len(m.calls) == 1 and "75 C" in m.status(1)["why"]
+
+
+def test_a_card_that_gets_hot_while_its_miner_is_ending(m):
+    m.until_mining()
+    m.stuck.add(1)
+    m.decide("other")
+    m.tick()
+    heat(m, 1, temp=91)
+    m.tick(4)
+    m.stuck.clear()
+    m.tick(20)
+    assert m.mined() == [0, 2, 3] and "88 C" in m.status(1)["why"]
+
+
+def test_a_card_whose_miner_has_ended_when_it_turns_out_hot(m):
+    m.until_mining()
+    heat(m, 1, temp=91)
+    m.tick(2)  # the first hot sample
+    m.ends(1, "KILL")
+    m.decide("other")
+    heat(m, 1, temp=60)
+    m.tick(100)
+    assert 1 not in m.mined() and "88 C" in m.status(1)["why"]
+    m.tick(101)
+    assert m.permit(1) == "mine other\n"
+
+
+def test_a_card_that_cools_down_at_once_waits_ten_minutes(m):
+    m.until_mining()
+    heat(m, 1, temp=90)
+    ticks_until(m, lambda: m.calls)
+    heat(m, 1, temp=40)
+    m.tick(200)  # and one tick more: they begin when it has ended
+    assert len(m.calls) == 1
+    m.tick()
+    assert m.calls[1:] == ["start 1: mine fake"]
+
+
+def test_the_heat_of_somebody_elses_job(m):
+    hold_file = m.host.hold(1, "sticky", "wolf")
+    m.begin()
+    heat(m, 1, temp=91, throttle=0x20)
+    m.tick(300)
+    hold_file.unlink()
+    m.tick(12)
+    heat(m, 1, temp=60, throttle=0)
+    m.tick(200)
+    assert m.mined() == [0, 1, 2, 3]
+    m.tick(20)
+    assert not [call for call in m.calls if call.startswith("stop")] and not m.sent
+
+
+@pytest.mark.parametrize("bit", [0x20, 0x40, 0x68])  # seen by software, by hardware
+def test_two_minutes_of_throttling_for_heat(m, bit):
+    m.until_mining()
+    heat(m, 2, throttle=bit)
+    m.tick(40)
+    assert m.calls == []
+    m.tick()
+    assert m.calls == ["stop 2: no permit"]
+    heat(m, 2, throttle=0)
+    m.tick()
+    assert "two minutes" in m.status(2)["why"] and len(m.sent) == 1
+    m.tick(199)
+    assert len(m.calls) == 1
+    m.tick()
+    assert m.calls[1:] == ["start 2: mine fake"]
+
+
+def test_two_minutes_are_two_minutes_with_fewer_samples(m):
+    m.until_mining()
+    heat(m, 2, throttle=0x20)
+    before, m.sampler = m.now, {"hangs": True}
+    while not m.calls and m.now < before + 300:
+        m.tick()  # starts one
+        m.tick()  # and finds it still running
+        m.samplers[-1].hangs = False
+    assert m.calls == ["stop 2: no permit"] and 120 <= m.now - before <= 132
+
+
+def test_throttling_now_and_then(m):
+    m.until_mining()
+    for _ in range(100):  # half of the time
+        heat(m, 2, throttle=0x20)
+        m.tick()
+        heat(m, 2, throttle=0)
+        m.tick()
+    assert m.calls == []
+    for _ in range(45):  # two thirds of it: the clocks go up and down
+        heat(m, 2, throttle=0x20)
+        m.tick(2)
+        heat(m, 2, throttle=0)
+        m.tick()
+    assert m.calls[0] == "stop 2: no permit"
+
+
+@pytest.mark.parametrize("bit", [0x8, 0x80, 0x88])
+def test_throttling_that_is_not_for_heat(m, bit):
+    m.until_mining()
+    heat(m, 2, throttle=bit)
+    m.tick(100)
+    assert m.calls == []
+
+
 # Controller: alerts and time
 
 
@@ -1854,11 +2504,11 @@ def test_an_alert_that_was_not_sent_survives_a_restart(m):
     assert len(m.sent) == 2
 
 
-def test_the_queue_holds_twenty(m):
+def test_the_queue_holds_forty(m):
     m.begin()
     for number in range(50):
         m.controller.alert(f"k{number}", "x")
-    assert len(json.loads((m.state / "alerts.json").read_text())["queue"]) == 20
+    assert len(json.loads((m.state / "alerts.json").read_text())["queue"]) == 40
 
 
 def test_the_market_jobs_alerts_leave_room_for_our_own(m):
@@ -1886,6 +2536,277 @@ def test_a_tick_that_raises_sends_no_watchdog(m, monkeypatch):
     with pytest.raises(ZeroDivisionError):
         m.tick()
     assert m.watchdog == []
+
+
+def standstill(m, hours):
+    for _ in range(hours):
+        m.jump(3600)
+        m.decide()
+        m.tick(2)
+
+
+def test_a_card_that_stands_still_for_a_day_is_told(m):
+    """A registration that somebody has forgotten: nothing else would say so."""
+    m.until_mining()
+    m.host.hold(1, "sticky", "somebody")
+    m.host.hold(2, "sticky", "somebody")
+    m.ends(1, "KILL")
+    m.ends(2, "KILL")
+    standstill(m, 23)
+    assert m.sent == []
+    standstill(m, 2)
+    ((_, text),) = m.sent
+    assert "card 1 (held by somebody), card 2 (held by somebody)" in text
+    assert "card 0" not in text
+    standstill(m, 23)
+    assert len(m.sent) == 1
+    standstill(m, 2)
+    assert len(m.sent) == 2
+
+
+@pytest.mark.parametrize("how", ["somebody computes", "not wanted", "not chosen"])
+def test_a_card_that_stands_still_for_a_reason(m, how):
+    m.decide(cards=[0])
+    m.begin()
+    m.host.hold(0, "sticky", "somebody")
+    for _ in range(50):
+        m.jump(3600)
+        if how == "somebody computes":
+            m.gpus[CARD_0] = gpu(71)
+        cards = [1] if how == "not chosen" else [0]
+        m.decide(profile=None if how == "not wanted" else "fake", cards=cards)
+        m.tick(3)
+        for letter in (LETTERS[minor] for minor in (1, 2, 3)):
+            m.controller.still.pop(uuid(letter), None)
+    assert m.sent == []
+
+
+def test_the_time_of_a_standstill_goes_on_after_a_restart(m):
+    m.begin()
+    m.host.hold(0, "sticky", "somebody")
+
+    def hours(count):
+        for _ in range(count):
+            m.jump(3600)
+            m.decide(cards=[0])
+            m.tick(2)
+
+    hours(13)
+    m.jump(3 * 86400)  # the host was off: that does not count
+    m.decide(cards=[0])
+    m.restart()
+    hours(10)
+    assert m.sent == []
+    hours(3)
+    assert len(m.sent) == 1
+
+
+def test_a_miner_that_ends_at_once_for_a_day_is_told(m):
+    """Each new start looks like mining for a moment."""
+    start = m.start
+
+    def ends(minor):
+        start(minor)
+        if minor == 0:
+            m.ends(0, 1)
+
+    m.start = ends
+    m.begin()
+    standstill(m, 26)
+    (text,) = [text for _, text in m.sent if "nobody else seen" in text]
+    assert "card 0 (" in text and "card 1" not in text
+
+
+def test_a_choice_of_cards_counts_while_nothing_may_be_mined(m):
+    m.settings["ready"] = "/none"
+    m.begin()
+    for _ in range(26):
+        m.jump(3600)
+        m.decide(cards=[2])
+        m.tick(2)
+    ((_, text),) = m.sent
+    assert "card 2 (the host's own check" in text and "card 0" not in text
+
+
+def test_the_standstill_of_a_card_that_is_gone_is_forgotten(m):
+    m.refuses = "nvml: x"
+    m.begin()
+    m.controller.still["GPU-of-somebody"] = 1.0
+    m.tick(3)
+    assert "GPU-of-somebody" in m.controller.still  # maybe not known yet after a boot
+    m.refuses = None
+    m.jump(60)
+    m.tick(3)
+    assert "GPU-of-somebody" not in m.controller.still
+
+
+@pytest.mark.parametrize("nothing", [{"profile": None}, {"cards": []}])
+def test_no_standstill_while_nothing_is_to_be_mined(m, nothing):
+    """Also of a card that the driver does not name at the moment."""
+    m.refuses = "nvml: x"
+    m.begin()
+    m.controller.still["GPU-of-somebody"] = 1.0
+    m.decide(**nothing)
+    m.tick()
+    assert m.controller.still == {}
+
+
+def test_a_card_that_the_driver_has_lost_is_told(m):
+    m.until_mining()
+    del m.gpus[CARD_0]
+    standstill(m, 26)
+    (text,) = [text for _, text in m.sent if "nobody else seen" in text]
+    assert "card 0 (the driver does not list it)" in text and "card 1" not in text
+
+
+def test_a_driver_that_names_no_card_for_a_day_is_told(m):
+    """As if it had failed when the host started."""
+    for file in m.p.gpus.glob("*/information"):
+        file.write_text(re.sub("GPU-.*", "GPU-????????-????", file.read_text()))
+    m.refuses = "nvml: x"
+    m.begin()
+    standstill(m, 26)
+    (text,) = [text for _, text in m.sent if "nobody else seen" in text]
+    assert "card 0 (the driver does not say its UUID), card 1" in text
+
+
+def test_samples_that_fail_for_a_day_are_told(m):
+    m.until_mining()
+    m.refuses = "nvml: x"
+    standstill(m, 26)
+    assert any("no GPU sample: nvml: x" in text for _, text in m.sent)
+
+
+def test_what_a_card_draws_is_in_the_status(m):
+    """For the tools that try the miners."""
+    m.gpus[CARD_0] = gpu(temp=61, throttle=0x20)
+    m.begin()
+    m.tick(2)
+    seen = m.status(0)
+    assert (seen["temp"], seen["throttle"]) == (61, 0x20) and seen["power"] > 0
+    m.refuses = "nvml: x"
+    m.jump(60)
+    m.tick(3)
+    assert m.status(0)["power"] is None
+
+
+def at(m, clock):
+    """Sets the clock of the host to the next time it is that late (UTC)."""
+    hours, minutes = map(int, clock.split(":"))
+    m.jump(((hours * 60 + minutes) * 60 - m.time) % DAY)
+
+
+@pytest.fixture
+def utc(monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_alerts_wait_until_the_quiet_hours_are_over(m, utc):
+    m.settings["quiet"] = ["21:00", "07:00"]
+    at(m, "23:14")
+    alerts = [{"key": f"k{n}", "text": f"alert {n}"} for n in range(2)]
+    m.decide(alerts=alerts)
+    m.begin()
+    m.tick(3)
+    m.decide()  # the causes have gone
+    m.restart()
+    for clock in ("23:59", "00:00", "06:59"):
+        at(m, clock)
+        m.decide()
+        m.tick(2)
+        assert m.sent == []
+    at(m, "07:00")
+    m.tick(6)
+    late = "(this was at 11:14 PM UTC on Friday)"
+    assert [text for _, text in m.sent] == [f"alert 0 {late}", f"alert 1 {late}"]
+
+
+def test_a_cause_that_lasts_is_told_once_a_day(m, utc):
+    m.settings["quiet"] = ["21:00", "07:00"]
+    m.supply("left", 1200, 0, 1, 2, 3)
+    m.sensor["left"] = {"status": 1}
+    at(m, "22:00")
+    m.begin()
+    for _ in range(3 * 48):  # three days, a look every half an hour
+        m.jump(1800)
+        m.decide()
+        m.tick(3)
+    sent = [(time.gmtime(m.time - m.now + now), text) for now, text in m.sent]
+    sent = [when for when, text in sent if text.startswith("power supply")]
+    assert [when.tm_hour for when in sent] == [7, 7, 7]
+    assert len({when.tm_mday for when in sent}) == 3
+
+
+@pytest.mark.parametrize(
+    ("quiet", "clock", "waits"),
+    [
+        (["21:00", "07:00"], "20:59", False),
+        (["21:00", "07:00"], "21:00", True),
+        (["21:00", "07:00"], "07:00", False),
+        (["01:00", "05:30"], "00:59", False),
+        (["01:00", "05:30"], "05:29", True),
+        (["01:00", "05:30"], "05:30", False),
+        (["01:00", "05:30"], "23:00", False),
+        (None, "03:00", False),
+    ],
+)
+def test_when_it_is_quiet(m, utc, quiet, clock, waits):
+    if quiet:
+        m.settings["quiet"] = quiet
+    m.decide(alerts=[{"key": "k", "text": "alert"}])
+    at(m, clock)
+    m.decide(alerts=[{"key": "k", "text": "alert"}])
+    m.begin()
+    m.tick()
+    assert [text for _, text in m.sent] == ([] if waits else ["alert"])
+
+
+def test_the_time_zone_of_the_owner(m, utc):
+    """The clock of the host may show another one."""
+    m.settings |= {"quiet": ["21:00", "07:00"], "zone": "Asia/Tokyo"}
+    at(m, "13:00")  # 10 PM there
+    m.decide(alerts=[{"key": "k", "text": "alert"}])
+    m.begin()
+    m.tick(3)
+    assert m.sent == []
+    at(m, "23:00")
+    m.tick(3)
+    (text,) = [text for _, text in m.sent if text.startswith("alert")]
+    assert "this was at 10:00 PM JST on " in text
+
+
+def test_the_quiet_hours_are_those_of_the_host(m, utc, monkeypatch):
+    m.settings["quiet"] = ["21:00", "07:00"]
+    at(m, "12:00")
+    monkeypatch.setenv("TZ", "XYZ-10")  # 22:00
+    time.tzset()
+    m.decide(alerts=[{"key": "k", "text": "alert"}])
+    m.begin()
+    m.tick(3)
+    assert m.sent == []
+
+
+def test_an_alert_that_is_being_sent_when_it_gets_quiet(m, utc):
+    m.settings["quiet"] = ["21:00", "07:00"]
+    at(m, "20:59")
+    m.jump(51)
+    m.alert = {"hangs": True}
+    m.decide(alerts=[{"key": f"k{n}", "text": f"alert {n}"} for n in range(2)])
+    m.begin()
+    m.tick(12)
+    assert len(m.sent) == 1 and m.alert_children[0].killed
+
+
+def test_an_alert_queued_by_an_older_version(m):
+    queue = [{"key": "k", "text": "alert"}]
+    (m.state / "alerts.json").write_text(json.dumps({"queue": queue, "sent": {}}))
+    m.begin()
+    m.tick()
+    assert [text for _, text in m.sent] == ["alert"]
 
 
 # Controller: GPU errors
@@ -2440,6 +3361,86 @@ def test_starts_that_do_not_count(m):
     crash(m)
     crash(m, 2)
     assert m.sent == []
+
+
+def reboot(m, number, hours=1):
+    m.jump(hours * 3600)
+    boot = f"{number:08x}{BOOT[8:]}"
+    m.p = dataclasses.replace(m.p, boot_id=boot)
+    m.decide()
+    m.restart()
+    m.tick(2)
+
+
+def test_a_host_that_restarts_again_and_again_is_not_mined_on(m):
+    """Maybe mining is what brings it down."""
+    m.begin()
+    for number in range(1, 3):
+        reboot(m, number)
+        assert m.sent == [] and m.status(0)["doing"] == "waiting"
+    reboot(m, 3)
+    assert len(m.sent) == 1 and "restarted 3 times in a day" in m.sent[0][1]
+    assert m.status(0)["doing"] == "off" and "wangcoin-start" in m.status(0)["why"]
+    reboot(m, 4, hours=30)  # that alone does not switch it on again
+    assert m.status(0)["doing"] == "off"
+    os.utime(m.p.state / "enabled", ns=(5, 5))  # wangcoin-start
+    m.tick()
+    assert m.status(0)["doing"] == "waiting"
+    reboot(m, 5)
+    assert m.status(0)["doing"] == "waiting" and len(m.sent) == 1
+
+
+def test_restarts_of_the_host_after_a_quiet_week(m):
+    m.begin()
+    m.jump(7 * 86400)
+    for number in range(1, 4):
+        reboot(m, number)
+    assert any("restarted 3 times in a day" in text for _, text in m.sent)
+    assert m.status(0)["doing"] == "off"
+
+
+def test_restarts_of_the_host_on_different_days(m):
+    m.begin()
+    for number in range(1, 8):
+        reboot(m, number, hours=13)
+    assert m.sent == [] and m.status(0)["doing"] == "waiting"
+
+
+def test_a_live_test_runs_after_many_restarts_of_the_host(m):
+    m.begin()
+    for number in range(1, 4):
+        reboot(m, number)
+    (m.p.state / "live-test").touch()
+    m.decide()
+    m.tick()
+    assert m.status(0)["doing"] == "waiting"
+
+
+def test_nothing_is_mined_before_the_host_has_checked_itself(m):
+    ready = m.host.root / "ready"
+    m.settings["ready"] = str(ready)
+    m.begin()
+    m.tick()
+    m.jump(700)
+    m.tick(2)
+    assert m.status(0)["doing"] == "off" and "own check" in m.status(0)["why"]
+    ready.write_text(f"{EARLIER_BOOT}\nchecked\n")  # before the last restart
+    m.tick()
+    assert m.status(0)["doing"] == "off"
+    ready.unlink()
+    os.mkfifo(ready)  # nobody writes to it: reading would wait for ever
+    m.tick()
+    assert m.status(0)["doing"] == "off"
+    ready.unlink()
+    elsewhere = m.host.root / "elsewhere"
+    elsewhere.write_text(f"{BOOT}\n")
+    ready.symlink_to(elsewhere)
+    m.tick()
+    assert m.status(0)["doing"] == "off"
+    ready.unlink()
+    ready.write_text(f"{BOOT}\nchecked\n")
+    m.tick(6)
+    assert m.status(0)["doing"] == "mining", m.status(0)
 
 
 def test_starts_of_the_day_before_do_not_count(m):

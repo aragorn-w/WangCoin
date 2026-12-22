@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wangcoin.cards import Paths, counts, dpkg_busy, holds  # noqa: E402
 
-KEYS = ("pids", "util", "temp", "power", "throttle")
+KEYS = ("pids", "util", "temp", "power", "limit", "throttle")
 MAX_PROCESSES = 1024  # of one kind on one GPU; with more the sample fails
 # Hardware slowdown, heat (two kinds) and power brake. Not the power limit: a busy
 # card is always at it, and idle ones report it too.
@@ -76,17 +76,20 @@ class Nvml:
             name = f"nvmlDeviceGet{kind}RunningProcesses_v3"
             self._call(name, gpu, byref(count), found)
             pids.update(info.pid for info in found[: count.value])
-        util, power, reasons = Utilization(), c_uint(), c_ulonglong()
+        util, reasons = Utilization(), c_ulonglong()
+        power, limit = c_uint(), c_uint()  # in milliwatts
         temp = Temperature(version=ctypes.sizeof(Temperature) | 1 << 24)
         self._call("nvmlDeviceGetUtilizationRates", gpu, byref(util))
         self._call("nvmlDeviceGetTemperatureV", gpu, byref(temp))
         self._call("nvmlDeviceGetPowerUsage", gpu, byref(power))
+        self._call("nvmlDeviceGetEnforcedPowerLimit", gpu, byref(limit))
         self._call("nvmlDeviceGetCurrentClocksEventReasons", gpu, byref(reasons))
         return uuid.value.decode(), {
             "pids": sorted(pids),
             "util": util.gpu,
             "temp": temp.temperature,
             "power": round(power.value / 1000, 1),
+            "limit": round(limit.value / 1000, 1),
             "throttle": reasons.value & THROTTLE,
         }
 

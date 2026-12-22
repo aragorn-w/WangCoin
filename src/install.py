@@ -14,6 +14,19 @@ check      says how the host differs from the repository; changes nothing
 DIR (default: local/ in the repository) holds host.json, payout/ and miners/.
 Exit status: 0 done, 2 refused or undone; for `check`, 2 if something differs.
 
+One of the keys in host.json:
+supplies   the power supplies: [{"name": "left", "sensor": "/sys/.../power1_input",
+           "watts": 1200, "cards": ["GPU-...", ...]}, ...]. `sensor` is a pattern that
+           fits one file of a hwmon driver: the load in microwatts. Miners stop when
+           that is over `watts`, and start as far as there is room. Every card is in one
+           supply. With [] nobody watches the power
+And three that may be left out:
+quiet      from when to when alerts wait: ["21:00", "07:00"]
+zone       the time zone of `quiet` and of the times in alerts, such as "Europe/Paris";
+           else that of the host
+ready      a file below /run that the host writes once its own checks after a start have
+           passed, with the boot id as its first line. Nothing is mined before
+
 The folder /var/lib/wangcoin means "installed": without it no miner can start, and a GPU
 job does not look for one. With it, a job needs everything in it. So it is complete at
 any time: while wangcoin is not installed it is called /var/lib/wangcoin.kept. There
@@ -29,6 +42,7 @@ import contextlib
 import dataclasses
 import fcntl
 import functools
+import glob
 import grp
 import hashlib
 import json
@@ -44,6 +58,7 @@ import sys
 import tarfile
 import time
 import zlib
+import zoneinfo
 from pathlib import Path, PurePosixPath
 
 sys.dont_write_bytecode = True  # root must leave no files in the repository
@@ -289,6 +304,7 @@ class Installer:
                 self.files[f"{OPT}/{folder}/{file.name}"] = file.read_bytes(), mode
         # gputest is built from this copy, which shows `check` whether it is current.
         self._text(f"{OPT}/lib/gputest.c", (src / "gpu/gputest.c").read_text())
+        self._check_host()
         self._text("etc/wangcoin/host.json", self.host)
         self._text(JOURNAL, (self.repo / "units/journald.conf").read_text())
         for name in self.profiles:
@@ -299,6 +315,68 @@ class Installer:
             except (OSError, LookupError, TypeError, ValueError, AttributeError) as e:
                 raise Refused(f"profile {name}: {type(e).__name__}: {e}") from None
         self._units()
+
+    def _check_host(self) -> None:
+        """The keys that only the controller reads. `uninstall` does without them."""
+        host = json.loads(self.host)
+        if "supplies" not in host:
+            raise Refused("host.json: supplies is missing; with [] nobody watches them")
+        checks = {"supplies": self._supplies, "quiet": self._quiet}
+        checks |= {"zone": zoneinfo.ZoneInfo, "ready": self._ready}
+        for key in checks.keys() & host.keys():
+            try:
+                checks[key](host[key])
+            except (Refused, TypeError, AttributeError, ValueError, KeyError) as error:
+                raise Refused(f"host.json: {key}: {error}") from None
+
+    def _supplies(self, supplies: list[dict]) -> None:
+        if not isinstance(supplies, list):
+            raise Refused("this is not a list")
+        sensors = set()
+        for supply in supplies:
+            if supply.keys() != {"name", "sensor", "watts", "cards"}:
+                raise Refused("each one has name, sensor, watts and cards")
+            match("[A-Za-z0-9][A-Za-z0-9 ._-]*", supply["name"], "a name")
+            sensor, watts = supply["sensor"], supply["watts"]
+            match("/.*/power[0-9]+_(input|average)", sensor, "a sensor")
+            files = glob.glob(sensor)
+            if len(files) != 1 or not os.path.isfile(files[0]):
+                raise Refused(f"{len(files)} files fit the sensor {sensor!r}, not one")
+            sensors.add(os.path.realpath(files[0]))
+            if type(watts) is not int or not 100 <= watts <= 3000:
+                raise Refused(f"{watts!r} is no sensible number of watts")
+            if not isinstance(supply["cards"], list):
+                raise Refused("cards is not a list")
+            for card in supply["cards"]:
+                match(f"GPU-{cards.UUID}", card, "a card")
+        names = {supply["name"] for supply in supplies}
+        if min(len(names), len(sensors)) < len(supplies):
+            raise Refused("two of them have the same name or sensor")
+        if not supplies:
+            return
+        listed = cards.gpu_minors(self.paths)
+        if len(listed) < len(self.minors):
+            raise Refused("the driver does not know every card's UUID: run nvidia-smi")
+        named = [card for supply in supplies for card in supply["cards"]]
+        for card in sorted({*listed, *named}):
+            if card not in listed:
+                raise Refused(f"the driver does not list {card}")
+            if (count := named.count(card)) != 1:
+                raise Refused(f"{card} is in {count} of them, not in one")
+
+    @staticmethod
+    def _quiet(hours: list[str]) -> None:
+        clock = "(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+        good = isinstance(hours, list) and len(hours) == 2 and hours[0] != hours[1]
+        if not good or not all(re.fullmatch(clock, hour) for hour in hours):
+            raise Refused(f'{hours!r} is not like ["21:00", "07:00"]')
+
+    @staticmethod
+    def _ready(file: str) -> None:
+        # In memory, so reading it cannot hang the controller; and gone after a restart.
+        name = r"[\w-][\w.-]*"
+        if not isinstance(file, str) or not re.fullmatch(f"/run(/{name})+", file):
+            raise Refused(f"{file!r} is not a file below /run")
 
     def _text(self, path: str, text: str, mode: int = 0o644) -> None:
         self.files[path] = text.encode(), mode
@@ -448,7 +526,8 @@ class Installer:
         wanted = {self.opt / "bin/gputest", *self.commands()}
         wanted |= {self.root / path for path in self.files}
         wanted |= {self.opt / f"miners/{folder}" for folder in self.miners}
-        found = [x for x in self.our_units() if x.is_file() or x.is_symlink()]
+        # Not folders for drop-ins, nor links to one: they are the maintainer's.
+        found = [x for x in self.our_units() if not x.is_dir() and x.suffix != ".d"]
         found += [self.root / DROP_IN, *self.our_links()]
         found.append(temporary(self.root / JOURNAL))
         for folder in ((self.root / DROP_IN).parent, self.etc):

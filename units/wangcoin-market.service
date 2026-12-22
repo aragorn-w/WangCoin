@@ -1,0 +1,19 @@
+# Decides which profile may run and checks the payouts. The only unit that receives the
+# exchange key.
+[Unit]
+Description=wangcoin market and payout checks
+ConditionPathExists=/var/lib/wangcoin/enabled
+ConditionPathExists=!/var/lib/wangcoin/live-test
+
+[Service]
+Type=oneshot
+ExecStart=/opt/wangcoin/lib/wangcoin/market.py
+User=wangcoin-money
+ImportCredential=wangcoin-kraken
+TimeoutStartSec=4min
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wangcoin/money
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=

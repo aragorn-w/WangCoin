@@ -1,0 +1,21 @@
+# Holds the private network (loopback only) and IPC namespace of one card's miner. The
+# miner and its sockets join them. Both must be asked for here: systemd 255 silently
+# leaves a miner that alone asks for a private IPC namespace in the host's.
+# Once this unit is inactive or failed, the namespace is gone: a miner started from
+# either state gets a new one.
+[Unit]
+Description=wangcoin network namespace of card %i
+StopWhenUnneeded=yes
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/sleep infinity
+User=wangcoin-fwd
+PrivateNetwork=yes
+PrivateIPC=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes

@@ -1,0 +1,15 @@
+# Installed once per endpoint as wangcoin-fwd-@ENDPOINT@@.socket. It listens inside the
+# card's namespace. Only the miner unit requires it; it is never enabled.
+[Unit]
+Description=wangcoin pool endpoint @ENDPOINT@ for card %i
+DefaultDependencies=no
+BindsTo=wangcoin-net@%i.service
+After=wangcoin-net@%i.service
+JoinsNamespaceOf=wangcoin-net@%i.service
+StopWhenUnneeded=yes
+StartLimitIntervalSec=0
+
+[Socket]
+ListenStream=@LISTEN@
+PrivateNetwork=yes
+TriggerLimitIntervalSec=0

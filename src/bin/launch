@@ -1,0 +1,95 @@
+#!/bin/sh
+# launch MINOR: starts what the card's permit allows, or refuses. The miner unit runs it
+# in its sandbox while it holds the card's lock exclusively, so nobody can register for
+# the card between the first check and the start.
+# Builtins only: the sandbox holds no other program. ROOT is for the tests.
+
+minor=$1
+opt=$ROOT/opt/wangcoin
+
+refuse() {
+    echo "launch: card $minor: $2" >&2
+    exit "$1"
+}
+
+# Sets `line` to a file's only line, or to nothing if it cannot be read or has more.
+one_line() {
+    line= more=
+    [ -r "$1" ] && { IFS= read -r line && IFS= read -r more && more=yes; } <"$1"
+    [ -z "$more" ] || line=
+}
+
+# A registration still being written (.name) does not count; every other entry does.
+[ -d "$ROOT/holds" ] && [ -r "$ROOT/holds" ] && [ -x "$ROOT/holds" ] ||
+    refuse 76 "cannot list its registrations"
+for hold in "$ROOT"/holds/*; do
+    if [ -e "$hold" ] || [ -L "$hold" ]; then
+        refuse 76 "reserved by a registration"
+    fi
+done
+
+one_line "$ROOT/permit"
+kind=${line%% *}
+what=${line#"$kind"}
+what=${what# }
+case $kind in
+mine | test) ;;
+*) refuse 77 "no permit" ;;
+esac
+
+one_line "$ROOT/sys/module/nvidia/version"
+driver=$line
+[ -n "$driver" ] && [ -e "$ROOT/usr/lib/x86_64-linux-gnu/libcuda.so.$driver" ] ||
+    refuse 78 "the loaded driver is not the installed one"
+
+if [ "$kind" = test ]; then
+    set -f # an argument may hold a *
+    exec "$opt/bin/gputest" $what
+fi
+
+uuid=
+for file in "$ROOT"/proc/driver/nvidia/gpus/*/information; do
+    [ -r "$file" ] || continue
+    this= number=
+    while read -r a b value; do
+        case "$a $b" in
+        "GPU UUID:") this=$value ;;
+        "Device Minor:") number=$value ;;
+        esac
+    done <"$file"
+    [ "$number" != "$minor" ] || uuid=$this
+done
+[ -n "$uuid" ] || refuse 79 "the driver does not list this card"
+
+one_line "$ROOT/residue/$minor"
+case $line in
+"$uuid $driver clean") wipe= ;;
+"$uuid $driver wipe") wipe=yes ;;
+*) refuse 79 "no passed residue test with this driver" ;;
+esac
+
+case $what in
+"" | *[!a-z0-9-]*) refuse 80 "not a profile name" ;;
+esac
+file=$opt/profiles/$what/argv
+[ -r "$file" ] || refuse 80 "unknown profile $what"
+# One argument per line, the program with its full path first.
+set --
+while IFS= read -r line || [ -n "$line" ]; do
+    while :; do
+        case $line in
+        *@WORKER@*) line=${line%%@WORKER@*}w$minor${line#*@WORKER@} ;;
+        *) break ;;
+        esac
+    done
+    set -- "$@" "$line"
+done <"$file"
+case $1 in
+/*) ;;
+*) refuse 80 "profile $what names no program" ;;
+esac
+
+if [ -n "$wipe" ]; then
+    "$opt/bin/gputest" wipe || refuse 81 "could not wipe its memory"
+fi
+exec "$@"

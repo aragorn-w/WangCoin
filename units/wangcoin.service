@@ -1,0 +1,22 @@
+# Decides when a miner may run. Every miner is bound to it, so without a live controller
+# there are no miners.
+[Unit]
+Description=wangcoin controller
+ConditionPathExists=/var/lib/wangcoin/enabled
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/opt/wangcoin/lib/wangcoin/controller.py
+User=@USER@
+WatchdogSec=30
+Restart=always
+RestartSec=60
+# systemd removes the folder, and with it every permit, whenever this service ends.
+RuntimeDirectory=wangcoin wangcoin/permit
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wangcoin/holds /var/lib/wangcoin/state
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

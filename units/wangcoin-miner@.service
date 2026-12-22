@@ -1,0 +1,61 @@
+# A miner sees one card, the files below and its pool; nothing else of the host. It ends
+# with the controller, and it cannot start while anybody else holds or has registered
+# for its card.
+[Unit]
+Description=wangcoin miner on card %i
+ConditionPathExists=/var/lib/wangcoin/enabled
+ConditionPathExists=/run/wangcoin/permit/%i
+BindsTo=wangcoin.service wangcoin-net@%i.service
+After=wangcoin.service wangcoin-net@%i.service
+JoinsNamespaceOf=wangcoin-net@%i.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/flock -n -x -E 75 /card.lock /opt/wangcoin/bin/launch %i
+User=wangcoin-m%i
+Slice=wangcoin.slice
+Environment=HOME=/tmp CUDA_CACHE_PATH=/tmp/cuda
+KillSignal=SIGKILL
+TimeoutStartSec=20
+TimeoutStopSec=10
+Restart=no
+PrivateNetwork=yes
+PrivateIPC=yes
+PrivateDevices=yes
+TemporaryFileSystem=/:ro
+# The library folder twice: the loader in /lib64 is a relative link into /lib.
+BindReadOnlyPaths=/usr/bin/flock /usr/bin/dash:/bin/sh /usr/lib64:/lib64
+BindReadOnlyPaths=/usr/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu
+BindReadOnlyPaths=/etc/ssl/certs /usr/share/ca-certificates /opt/wangcoin /opt/wangcoin/etc/hosts:/etc/hosts
+BindReadOnlyPaths=/var/lib/wangcoin/cards/%i:/card.lock /var/lib/wangcoin/holds/%i:/holds
+BindReadOnlyPaths=/var/lib/wangcoin/state/residue:/residue /run/wangcoin/permit/%i:/permit
+BindPaths=/dev/nvidia%i /dev/nvidiactl /dev/nvidia-uvm
+TemporaryFileSystem=/tmp:size=512M,mode=1777 /dev/shm:size=64M,mode=1777
+# systemd adds /run to the empty root by itself, and /sys and /proc, where the cgroup tree
+# and the list of file locks name other processes of the host.
+TemporaryFileSystem=/run:ro,mode=0000
+InaccessiblePaths=/sys/fs/cgroup /proc/locks /dev/pts /dev/mqueue /dev/hugepages
+DeviceAllow=/dev/nvidia%i rw
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register
+UMask=0077
+MemoryMax=8G
+MemorySwapMax=0
+TasksMax=512
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200

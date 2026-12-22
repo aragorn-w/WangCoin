@@ -1,0 +1,139 @@
+#!/usr/bin/python3 -I
+"""forward ENDPOINT MINOR: connects a card's miner to one pool endpoint.
+
+systemd starts it, outside the miner's network namespace, when the miner opens the
+endpoint's loopback address. It picks a public address of the pool and becomes
+systemd-socket-proxyd. While it cannot, it waits and tries again: if it ended, the
+miner's waiting connection would make systemd start it again at once. It ends only when
+its miner is gone: as long as it runs, systemd keeps the card's network namespace, and
+the controller starts no new miner.
+"""
+
+import errno
+import ipaddress
+import itertools
+import json
+import os
+import re
+import socket
+import sys
+import time
+from pathlib import Path
+
+PROXY = "/usr/lib/systemd/systemd-socket-proxyd"
+DAY = 24 * 3600
+
+
+class Refused(Exception):
+    pass
+
+
+def resolve(host: str) -> list[str]:
+    found = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    return [address[0] for *_, address in found]
+
+
+def is_local(address: str) -> bool:
+    """Whether this host has the address; also True if that cannot be told."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind((address, 0))
+        except OSError as error:
+            return error.errno != errno.EADDRNOTAVAIL
+    return True
+
+
+def is_public(address) -> bool:
+    return address.version == 4 and address.is_global and not address.is_multicast
+
+
+def choose(
+    addresses: list[str], own: set[str], last: str | None, is_local
+) -> str | None:
+    """The public IPv4 address after `last`, in turn; None if there is none."""
+    usable = sorted(
+        ip
+        for ip in set(map(ipaddress.ip_address, addresses))
+        if is_public(ip) and str(ip) not in own and not is_local(str(ip))
+    )
+    try:
+        later = [ip for ip in usable if ip > ipaddress.IPv4Address(last)]
+    except ValueError:  # there is no last one
+        later = []
+    return str((later or usable)[0]) if usable else None
+
+
+def own_addresses(file: Path, now: float) -> set[str]:
+    """This network's public addresses. Without them, no address can be checked."""
+    if not 0 <= now - file.stat().st_mtime <= DAY:
+        raise Refused("own-addresses is not from the last 24 hours")
+    own = {ipaddress.ip_address(line) for line in file.read_text().split()}
+    if not any(map(is_public, own)):
+        raise Refused("own-addresses names no public IPv4 address")
+    return {str(address) for address in own}
+
+
+def target(endpoint: str, minor: str, root: Path, resolve, is_local, now) -> str:
+    """The IP:PORT to connect to. Raises whatever is in the way."""
+    own = own_addresses(root / "var/lib/wangcoin/money/own-addresses", now())
+    permit = (root / "run/wangcoin/permit" / minor).read_text()
+    mine = re.fullmatch(r"mine ([a-z0-9-]+)\n?", permit)
+    if not mine:
+        raise Refused("the permit is not for mining")
+    opt = root / "opt/wangcoin"
+    profile = json.loads((opt / "profiles" / mine[1] / "profile.json").read_text())
+    if not profile["endpoints"].get(endpoint):
+        raise Refused(f"profile {mine[1]} does not use it")
+    host, port = (opt / "endpoints" / endpoint).read_text().split()
+    port = int(port)
+    if not 0 < port < 65536:
+        raise Refused(f"no such port: {port}")
+    state = root / "run/wangcoin-fwd" / f"{endpoint}-{minor}"
+    last = state.read_text(errors="replace").strip() if state.exists() else None
+    address = choose(resolve(host), own, last, is_local)
+    if address is None:
+        raise Refused(f"no usable address for {host}")
+    state.write_text(address + "\n")
+    return f"{address}:{port}"
+
+
+def miner_is_gone(minor: str, root: Path) -> bool:
+    """A connection made just before the miner ended can start this program after it."""
+    unit = f"wangcoin.slice/wangcoin-miner@{minor}.service"
+    try:
+        events = (root / "sys/fs/cgroup" / unit / "cgroup.events").read_text()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return "populated 0" in events
+
+
+def main(
+    argv: list[str],
+    root: Path = Path("/"),
+    resolve=resolve,
+    is_local=is_local,
+    execv=os.execv,
+    sleep=time.sleep,
+    now=time.time,
+) -> None:
+    endpoint, minor = argv
+    said = None
+    for wait in itertools.chain((5, 10, 20, 40), itertools.repeat(60)):
+        if miner_is_gone(minor, root):
+            return
+        try:
+            to = target(endpoint, minor, root, resolve, is_local, now)
+            execv(PROXY, [PROXY, "--exit-idle-time=60", to])
+            return  # only in the tests
+        except Exception as error:  # whatever it is, ending would be worse
+            why = f"{type(error).__name__}: {error}"
+        if why != said:
+            print(f"forward: {endpoint} on card {minor}: {why}", file=sys.stderr)
+            said = why
+        sleep(wait)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

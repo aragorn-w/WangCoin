@@ -1,0 +1,8 @@
+# The forwarders. No dash in the name: wangcoin-fwd.slice would be a child of
+# wangcoin.slice and starve together with the miners.
+[Unit]
+Description=wangcoin pool forwarders
+
+[Slice]
+CPUQuota=50%
+MemoryMax=256M

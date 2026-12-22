@@ -1,0 +1,11 @@
+# All miners together: only what research leaves over.
+[Unit]
+Description=wangcoin miners
+
+[Slice]
+CPUWeight=idle
+CPUQuota=1600%
+MemoryMax=32G
+MemorySwapMax=0
+IOWeight=1
+IOReadBandwidthMax=/opt 50M

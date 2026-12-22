@@ -1,0 +1,33 @@
+# Installed once per endpoint as wangcoin-fwd-@ENDPOINT@@.service. It runs outside the
+# card's namespace and carries what its socket accepts to the pool.
+# It ends with its miner: PartOf= when the miner is stopped, StopPropagatedFrom= when the
+# miner ends by itself. A forwarder left behind keeps the socket and the namespace, and
+# no miner starts in an old namespace.
+# No StopWhenUnneeded=: being triggered by a socket does not count as being needed, so
+# systemd would stop it as soon as it is up.
+[Unit]
+Description=wangcoin forwarder to @ENDPOINT@ for card %i
+BindsTo=wangcoin-fwd-@ENDPOINT@@%i.socket
+After=wangcoin-fwd-@ENDPOINT@@%i.socket
+PartOf=wangcoin-miner@%i.service
+StopPropagatedFrom=wangcoin-miner@%i.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/opt/wangcoin/bin/forward @ENDPOINT@ %i
+User=wangcoin-fwd
+Slice=wangcoinfwd.slice
+RuntimeDirectory=wangcoin-fwd
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=infinity
+TimeoutStopSec=5
+# A second layer below the checks in `forward`. 127.0.0.53 answers its name lookups.
+IPAddressDeny=localhost link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10
+IPAddressDeny=172.16.0.0/12 192.168.0.0/16 ::/0
+IPAddressAllow=127.0.0.53
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes

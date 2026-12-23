@@ -68,6 +68,20 @@ OPTIONS = {
     },
 }
 
+# Every host and port a profile's miner is carried to; it reaches nothing else. An
+# endpoint more or less is a way out of its sandbox, so it needs a look here first.
+# KRig has a second one, which the owner agreed to: while it cannot reach its maker's
+# fee server, the card stands idle for longer than the fee would have taken.
+ENDPOINTS = {
+    "fake": {"fake": "one.one.one.one:443"},
+    "pearl-lucky-bzminer": {"luckypool": "pearl-us-west.luckypool.io:3360"},
+    "pearl-lucky-krig": {
+        "luckypool": "pearl-us-west.luckypool.io:3360",
+        "prl-devfee": "prl-devfee.kryptex.network:8048",
+    },
+    "pearl-lucky-onezerominer": {"luckypool": "pearl-us-west.luckypool.io:3360"},
+}
+
 
 def each_real(test):
     return pytest.mark.parametrize("name", sorted(REAL))(test)
@@ -125,6 +139,11 @@ def test_an_endpoint_name_has_one_address():
     for profile in PROFILES.values():
         for endpoint, address in profile["endpoints"].items():
             assert addresses.setdefault(endpoint, address) == address
+
+
+def test_the_endpoints_are_the_reviewed_ones():
+    found = {name: profile["endpoints"] for name, profile in PROFILES.items()}
+    assert found == ENDPOINTS
 
 
 @each_real

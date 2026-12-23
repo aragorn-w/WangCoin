@@ -19,7 +19,10 @@
       "--no-intel"
     ]
   },
-  "endpoints": {"luckypool": "pearl-us-west.luckypool.io:3360"},
+  "endpoints": {
+    "luckypool": "pearl-us-west.luckypool.io:3360",
+    "prl-devfee": "prl-devfee.kryptex.network:8048"
+  },
   "address_prefix": "prl",
   "exchange": {
     "asset": "PEARL",

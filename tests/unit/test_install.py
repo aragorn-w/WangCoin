@@ -2951,6 +2951,44 @@ def test_other_endpoints_need_no_other_name(installed):
     assert installed.installer().check() == []
 
 
+def test_the_fee_server_of_krig_needs_no_other_name(site, monkeypatch):
+    """The repository's profile, on a host that got it before it had that endpoint."""
+    name = "pearl-lucky-krig"
+    shipped = (REPO / f"profiles/{name}.json").read_text()
+    before = json.loads(shipped)
+    del before["endpoints"]["prl-devfee"]
+
+    def unpack(archive, sha256, into):  # its archive is not in the public repository
+        into.mkdir()
+        site.program(into / "krig-miner")
+
+    monkeypatch.setattr(install, "unpack", unpack)
+    record = {"address": address("prl")}
+    (site.local / "payout/pearl.json").write_text(json.dumps(record))
+    site.save_host(profiles=[name])
+    file = site.repo / f"profiles/{name}.json"
+    marks = site.state / "state/profiles.json"
+    file.write_text(json.dumps(before))
+    site.installer().install()
+    mark = json.loads(marks.read_text())[name]
+    file.write_text(shipped)
+    site.installer().update()
+    assert json.loads(marks.read_text())[name] == mark
+    assert site.at("opt/wangcoin/etc/hosts").read_text() == (
+        "127.0.0.1 localhost\n"
+        "127.1.0.1 pearl-us-west.luckypool.io\n"
+        "127.1.0.2 prl-devfee.kryptex.network\n"
+    )
+    drop_in = site.at("etc/systemd/system/wangcoin-miner@.service.d/endpoints.conf")
+    sockets = "wangcoin-fwd-luckypool@%i.socket wangcoin-fwd-prl-devfee@%i.socket"
+    assert drop_in.read_text().splitlines()[-3:] == [
+        "[Unit]",
+        f"Requires={sockets}",
+        f"After={sockets}",
+    ]
+    assert site.installer().check() == []
+
+
 @pytest.mark.parametrize("folder", ["money", "cards"])
 def test_check_names_a_folder_of_somebody_else(installed, folder):
     owner = {"money": "wangcoin-money", "cards": "root"}[folder]

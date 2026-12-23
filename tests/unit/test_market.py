@@ -105,6 +105,7 @@ class World:
         self.decision = None
         self.sent = {}  # alert key -> when the controller sent it last
         self.alerts = []
+        self.uuids = {}  # as status.json has them, if it does
 
     def good(self, coin):
         self.answers |= {
@@ -175,6 +176,7 @@ class World:
             "rates": self.rates,
             "bench": self.bench,
             "hours": self.hours,
+            "uuids": self.uuids or market.present_cards(self.hours, {}),
             "doing": {n: self.doing(n) for n in self.cards},
             "key": self.key,
         }
@@ -1044,6 +1046,62 @@ def test_half_of_the_benchmarked_work_over_six_mining_hours():
     assert "credited" in w.decision["why"]
     assert len(w.alerts) == 1
     assert "card" not in w.alerts[0]
+
+
+def test_a_number_that_was_another_card():
+    hours = [
+        {"hour": hour, "minor": minor, "uuid": uuid}
+        for hour, uuids in enumerate(("AB", "AB", "BA", "BA"))
+        for minor, uuid in enumerate(uuids)
+    ]
+
+    def left(hours, status=None):
+        uuids = market.present_cards(hours, status or {})
+        return market.of_present_cards(hours, uuids)
+
+    assert left(hours) == hours[4:]
+    assert left(hours[:4]) == hours[:4]
+    # before the first hour after a restart is over, the controller knows it already
+    cards = {"0": {"uuid": "B"}, "1": {"uuid": "A"}, "2": {"doing": "off"}}
+    assert left(hours[:4], {"cards": cards}) == []
+    old = [{"hour": 0, "minor": 0}]  # by an earlier version
+    assert left(old) == old
+    assert left(old + hours[:4]) == hours[:4]
+
+
+def test_an_hour_of_two_cards_does_not_count():
+    hour = START // HOUR * HOUR
+    ran = {"profile": KRIG["name"], "since": 0.0, "bench": False}
+    samples = [
+        {
+            "time": hour + n * HOUR,
+            "ran": ran,
+            "coins": {"pearl": {"hashes": {"w0": n * 9e15}}},
+        }
+        for n in range(2)
+    ]
+    line = {"hour": hour, "minor": 0, "mining_s": 1200, "starved": False}
+    assert len(market.work(KRIG, [line], samples)) == 1
+    assert market.work(KRIG, [line | {"mixed": True}], samples) == []
+
+
+def test_the_trial_of_another_card_is_forgotten():
+    w = World()
+    w.run()
+    w.pass_hours(1)
+    w.uuids = {n: f"GPU-{n}" for n in w.cards}
+    w.wait(300)
+    trials = {
+        f"{KRIG['name']} {n}": {"state": "good", "at": w.now, "tries": 0}
+        for n in (1, 2)
+    }
+    w.memory["trials"] |= trials | {KRIG["name"]: trials[f"{KRIG['name']} 1"]}
+    w.uuids[1] = "GPU-new"
+    w.memory["mining"] = dict.fromkeys("0123", 1.0)
+    w.wait(300)
+    assert w.memory["mining"]["1"] != 1.0 == w.memory["mining"]["2"]
+    assert set(w.memory["trials"]) == {KRIG["name"], f"{KRIG['name']} 2"}
+    assert w.memory["uuids"]["1"] == "GPU-new"
 
 
 def test_which_hours_of_a_card_count():

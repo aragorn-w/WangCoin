@@ -2810,6 +2810,7 @@ def test_a_card_without_a_uuid_yet(site, supplies):
 
 NO_HOURS = [None, [], "21:00", ["21:00"], ["21:00", "7:00"], ["24:00", "07:00"]]
 NO_HOURS += [["07:00", "07:00"], ["21:00", "07:60"], [21, 7], ["21:00\n", "07:00"]]
+NO_HOURS += [["21:00", "07:01"], ["09:00", "20:00"], ["01:00", "00:30"]]  # too long
 
 
 @pytest.mark.parametrize("value", NO_HOURS)

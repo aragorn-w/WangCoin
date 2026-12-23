@@ -102,6 +102,8 @@ XID_OF_PROGRAMS = {
 READINGS = 4  # that a start goes by, one in every tick
 FAR = 1.15  # times the limit: all miners on that supply stop at once
 SETTLE_S = 8  # after a stop, until the next one: the readings are 3 to 6 s behind
+# A card also draws through its slot, which another supply can feed: at most so many watts.
+SLOT_W = 75
 # Heat, in degrees Celsius. nvidia-smi says of the RTX 3090: the card tries to stay at 83,
 # and lowers its clocks from 93 by software and from 95 by hardware. So at 88 its cooler
 # is no longer enough, and there is some room left. Unused cards were seen at 41 to 52: one
@@ -131,7 +133,6 @@ class Card:
     hot: int = 0  # in a row
     slowed_s: float = 0.0  # time with lower clocks for heat, less that without
     draws: deque = field(default_factory=lambda: deque(maxlen=READINGS))  # in watts
-    cooling: bool = False  # its last miner was stopped for heat
 
 
 @dataclass(frozen=True)
@@ -165,7 +166,7 @@ def step(
     if now < card.blocked_until or now - card.idle_since < idle_s:
         return None
     card.running, card.asked_stop, card.started_at = True, False, now
-    card.halted, card.cooling, card.hot, card.slowed_s = "", False, 0, 0
+    card.halted, card.hot, card.slowed_s = "", 0, 0
     card.draws.clear()
     return "start"
 
@@ -196,7 +197,6 @@ class Supply:
     misses: int = 0  # in a row
     why: str = ""  # of the last one
     stopped_at: float = float("-inf")
-    mined_at: float = float("-inf")  # when a miner was last seen on it
 
     def __str__(self) -> str:
         return f"power supply {self.name}"
@@ -449,6 +449,7 @@ class Controller:
         self.sample, self.bad_samples, self.sample_why = None, 0, ""
         self.good_at = float("-inf")  # when the last good one came in
         self.supplies = [Supply(**given) for given in host["supplies"]]
+        self.mined_at = float("-inf")  # when a miner was last seen
         self.miner_pids: dict[int, set[int]] = {}
 
         # What a controller before this one left behind.
@@ -470,6 +471,7 @@ class Controller:
         # does not count.
         gap = max(0, wall() - old.get("time", wall()))
         self.still = {uuid: at + gap for uuid, at in old.get("still", {}).items()}
+        self.cooling = set(old.get("cooling", []))  # UUIDs: stopped for heat
         self.zone = ZoneInfo(host["zone"]) if "zone" in host else None
         self.uses: dict[int, tuple] = {}  # what each card did since the last tick
         self.last_tick = clock()
@@ -488,6 +490,8 @@ class Controller:
         self._send_alerts(now)
         self._check_numbers()  # before the next line reads them anew
         self._poll_sampler(now)
+        if self.journal.get("nameless"):  # maybe the driver has just said a UUID
+            self._mark_errors([])
         for supply in self.supplies:
             self._read(supply)
         live = (self.p.state / "live-test").exists()
@@ -546,6 +550,7 @@ class Controller:
             fails = card.fails
             order = step(card, seen, now, may_start, idle_s if test is None else 0)
             if order == "start":
+                self.cooling.discard(card.uuid)
                 starts[minor] = Run(want, test, driver, unit["InvocationID"])
                 log(f"card {minor}: start `{want}`")
             elif order == "stop":
@@ -554,7 +559,7 @@ class Controller:
                 self._say(f"card {minor}", f"card {minor}: stop: {why}")
             if 3 <= card.fails != fails and code in BROKEN:
                 text = f"card {minor} does not mine: {card.fails} failures in a row, "
-                self.alert(f"broken-{minor}", f"{text}the last one: {BROKEN[code]}")
+                self.alert(f"broken-{card.uuid}", f"{text}the last one: {BROKEN[code]}")
             self.used[card.uuid] = seen_used
             found[minor] = (card, seen, bool(out), used, want, hold)
         self._remove_permits()
@@ -712,28 +717,34 @@ class Controller:
     def _guard_power(self, now: float) -> dict[int, str]:
         """The cards whose miner has to stop, and why."""
         halts = {}
+        everywhere = [card for card in self.cards.values() if card.running]
+        if everywhere:
+            self.mined_at = now
         for supply in self.supplies:
             mined = self._mined(supply)
-            if mined:
-                supply.mined_at = now
             running = [card for card in mined if not card.asked_stop]
             stop = []
             if supply.misses >= 2:
                 why = f"{supply} cannot be read: {supply.why}"
-                minors = self._minors(supply)
-                cards = ", ".join(f"card {n}" for n in minors) or "no card"
-                self.alert(f"unread-{supply.name}", f"{why}. Not mined on: {cards}")
-                stop = running
+                self.alert(
+                    f"unread-{supply.name}", f"{why}. Nothing is mined meanwhile"
+                )
+                # Those on another supply, too: they draw from this one through the slot.
+                stop = [card for card in everywhere if not card.asked_stop]
             elif supply.fresh and supply.loads[-1] > supply.watts:
                 load = supply.loads[-1]
                 why = f"{supply} was at {load:.0f} W of {supply.watts} W"
-                if load > FAR * supply.watts:
+                if mined and load > FAR * supply.watts:
                     stop = running
-                elif running and now - supply.stopped_at >= SETTLE_S:
-                    running.sort(key=lambda card: card.draws[-1] if card.draws else 0)
-                    stop = running[-1:]
-                if now - supply.mined_at >= SETTLE_S:
-                    text = f"{why}, and no miner runs on it: this is other work"
+                elif now - supply.stopped_at >= SETTLE_S:
+                    # Without a miner of its own: one that draws from it through the slot.
+                    others = [card for card in everywhere if not card.asked_stop]
+                    stop = sorted(
+                        running or (others if not mined else []),
+                        key=lambda card: card.draws[-1] if card.draws else 0,
+                    )[-1:]
+                if now - self.mined_at >= SETTLE_S:
+                    text = f"{why}, and no miner runs: this is other work"
                     self.alert(f"overload-{supply.name}", text)
             if stop:
                 supply.stopped_at = now
@@ -799,10 +810,10 @@ class Controller:
                 halts[minor] = "heat has slowed it down for two minutes"
             else:
                 continue
-            card.cooling = True
+            self.cooling.add(card.uuid)
             text = f"card {minor} is too hot to mine on: {halts[minor]}. It is tried "
             text += f"again after ten minutes, if it is below {COOLED} C then"
-            self.alert(f"heat-{minor}", text)
+            self.alert(f"heat-{card.uuid}", text)
         return halts
 
     def _hold(self, card: Card) -> str | None:
@@ -810,29 +821,40 @@ class Controller:
         for everybody else."""
         gpus = self.sample["gpus"]
         temp = gpus[card.uuid]["temp"]
-        if card.cooling and temp >= COOLED:
+        if card.uuid in self.cooling and temp >= COOLED:
             return f"it is at {temp} C and has to cool down to below {COOLED} C"
         if not self.supplies:
             return None
-        found = [supply for supply in self.supplies if card.uuid in supply.cards]
-        if not found:
+        if not any(card.uuid in supply.cards for supply in self.supplies):
             return "host.json does not say which power supply feeds it"
-        supply = found[0]
+        if self.bad_samples:  # the draws below are older than the load
+            return f"no GPU sample: {self.sample_why}"
+        limit = gpus[card.uuid]["limit"]
+        for supply in self.supplies:
+            more = limit if card.uuid in supply.cards else min(limit, SLOT_W)
+            if why := self._no_room(supply, more, gpus):
+                return why
+        return None
+
+    def _no_room(self, supply: Supply, more: float, gpus: dict) -> str | None:
+        """Why this supply may not get a miner that draws so many watts from it."""
         if supply.misses:  # one is enough here: the load below would be an older one
             return f"{supply} cannot be read: {supply.why}"
         if len(supply.loads) < READINGS:
             return f"the load of {supply} is not known yet"
-        if self.bad_samples:  # the draws below are older than the load
-            return f"no GPU sample: {self.sample_why}"
-        # Every miner on it may still go up to the limit of its card. One that is getting
-        # ready draws little, so its lowest draw counts. In the first seconds none does: a
+        # Every miner may still go up to the limit of its card; one that is on another
+        # supply takes no more than SLOT_W of that from here. One that is getting ready
+        # draws little, so its lowest draw counts. In the first seconds none does: a
         # sample can already show what the load does not show yet.
-        most = max(supply.loads) + gpus[card.uuid]["limit"]
-        for other in self._mined(supply):
+        most = max(supply.loads) + more
+        for other in self.cards.values():
+            if not other.running:
+                continue
             if other.uuid not in gpus:
                 return f"the driver does not list card {other.minor}, but a miner runs"
             draw = min(other.draws) if len(other.draws) == READINGS else 0
-            most += max(0, gpus[other.uuid]["limit"] - draw)
+            rest = max(0, gpus[other.uuid]["limit"] - draw)
+            most += rest if other.uuid in supply.cards else min(rest, SLOT_W)
         if most > supply.watts:
             return (
                 f"{supply} has no room for its miner: it could come to {most:.0f} W of "
@@ -949,7 +971,7 @@ class Controller:
         """A driver that is loaded again can number the GPUs in another order. Then each
         card would be judged by what runs on another one. It may not know the UUIDs yet,
         but it knows the slots."""
-        self._read_slots()
+        self.slots |= self._read_slots()
         for uuid, minor in gpu_minors(self.p).items():
             for card in self.cards.values():
                 if (card.uuid == uuid) != (card.minor == minor):
@@ -957,7 +979,7 @@ class Controller:
 
     def _out(self, card: Card, driver: str) -> str | None:
         """Why a card is taken out until a person, or a new driver, brings it back."""
-        mark = self.state / "gpu-error" / str(card.minor)
+        mark = self.state / "gpu-error" / card.uuid
         if may_exist(mark):
             return f"GPU error: {_text(mark).strip()}"
         if self._memory(card, driver) == "failed":
@@ -989,12 +1011,30 @@ class Controller:
         cursors = [line for line in lines if line.startswith("-- cursor: ")]
         if cursors:
             cursor = cursors[-1].removeprefix("-- cursor: ")
-        self.journal = {"cursor": cursor, "time": begin}
-        for slot, number in XID.findall(done.stdout):
+        self.journal |= {"cursor": cursor, "time": begin}
+        self._mark_errors(XID.findall(done.stdout))
+
+    def _mark_errors(self, found: list) -> None:
+        """Takes cards out for GPU errors: slot and number of each. The mark has the UUID,
+        as the numbers of the cards can change. A card without one is not mined on, and
+        its error waits until the driver says it."""
+        waiting = dict(self.journal.get("nameless", []))
+        found = [*waiting.items(), *found]
+        found = [(s, n) for s, n in found if int(n) not in XID_OF_PROGRAMS]
+        errors = dict(reversed(found))  # slot -> the first error of that card
+        self.journal["nameless"] = [
+            (slot, number)
+            for slot, number in errors.items()
+            if self.slots.get(slot) in self.unknown
+            # Or no driver was loaded a moment ago, or is not yet.
+            or (slot not in self.slots and (slot in waiting or not self.slots))
+        ]
+        for slot, number in errors.items():
             minor = self.slots.get(slot)
-            mark = self.state / "gpu-error" / str(minor)
-            ours = minor in self.cards or minor in self.unknown
-            if int(number) in XID_OF_PROGRAMS or not ours or may_exist(mark):
+            if minor not in self.cards:
+                continue
+            mark = self.state / "gpu-error" / self.cards[minor].uuid
+            if may_exist(mark):
                 continue
             _write(mark, f"Xid {number}\n")
             self.alert(
@@ -1136,7 +1176,7 @@ class Controller:
                 _write(self.state / "residue" / str(minor), record)
             if code == 11 and wiped:
                 self.alert(
-                    f"residue-{minor}-{run.driver}",
+                    f"residue-{card.uuid}-{run.driver}",
                     f"card {minor} does not mine: its memory test failed. What other "
                     "programs left in GPU memory stays readable, even after wiping.",
                 )
@@ -1186,6 +1226,7 @@ class Controller:
         if self.sample and not self.bad_samples:
             gpu = self.sample["gpus"].get(card.uuid, {})
         said = {"doing": doing, "why": why, "idle_s": round(idle), "profile": profile}
+        said["uuid"] = card.uuid
         return said | {key: gpu.get(key) for key in ("power", "temp", "throttle")}
 
     def _write_status(self, found: dict, decision, chosen, idle_s, live: bool) -> None:
@@ -1216,6 +1257,7 @@ class Controller:
             "hour": self.hour,
             "journal": self.journal,
             "still": self.still,
+            "cooling": sorted(self.cooling),
         }
         _write(self.state / "status.json", json.dumps(content) + "\n")
 
@@ -1240,8 +1282,14 @@ class Controller:
         pressure = re.search(r"^some .*avg300=([0-9.]+)", text, re.MULTILINE)
         starved = pressure is not None and float(pressure[1]) > 20
         for minor, (part, temp, throttled) in self.uses.items():
-            blank = {"temp_max": None, **dict.fromkeys((*PARTS, *TIMES), 0)}
-            line = self.hour["cards"].setdefault(str(minor), blank)
+            uuid, lines = self.cards[minor].uuid, self.hour["cards"]
+            line = lines.get(str(minor))
+            if not line or line.get("uuid") != uuid:
+                # `mixed`: the number was another card's in this hour, too. The pool has
+                # credited the work of both to it.
+                zeros = dict.fromkeys((*PARTS, *TIMES), 0)
+                line = {"uuid": uuid, "mixed": bool(line), "temp_max": None, **zeros}
+                lines[str(minor)] = line
             line[part] += spent
             line["throttle_s"] += spent * throttled
             line["starved_s"] += spent * starved
@@ -1255,6 +1303,7 @@ class Controller:
         for minor, line in self.hour["cards"].items():
             times = {key: round(line[key]) for key in PARTS}
             whole = {"hour": self.hour["hour"], "minor": int(minor), **times}
+            whole |= {"uuid": line.get("uuid"), "mixed": line.get("mixed", False)}
             whole["temp_max"] = line["temp_max"]
             whole["throttle_s"] = round(line["throttle_s"])
             whole["starved"] = line["starved_s"] >= HOUR / 2

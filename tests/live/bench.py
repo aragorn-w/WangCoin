@@ -63,6 +63,8 @@ from wangcoin.market import (  # noqa: E402
     _lines,
     _load,
     _write,
+    of_present_cards,
+    present_cards,
     work,
 )
 
@@ -275,6 +277,8 @@ def read(root: Path, names: list[str], days: float, now: float):
         return [line for line in lines if now - days * DAY <= line[key] <= now]
 
     hours = recent(state / "state/hours.jsonl", "hour")
+    uuids = present_cards(hours, _load(state / "state/status.json", {}))
+    hours = of_present_cards(hours, uuids)
     samples = recent(state / "money/samples.jsonl", "time")
     ran = [s["ran"]["profile"] for s in samples if s["ran"]["bench"]]
     profiles = [installed(root, n) for n in names or dict.fromkeys(filter(None, ran))]

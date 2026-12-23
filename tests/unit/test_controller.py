@@ -1924,6 +1924,50 @@ def test_a_supply_that_others_overload(m):
     assert "no room" in m.status(0)["why"] and m.status()["used"][CARD_0] is None
 
 
+def test_a_miner_on_another_supply_gives_way_too(m):
+    """It draws from this one through its slot. Only without any is it others' work."""
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    m.host.hold(0, "sticky", "wolf")
+    m.host.hold(1, "sticky", "wolf")
+    m.tick(6)
+    m.calls.clear()
+    m.draws[3] = 340.0
+    m.tick(6)
+    m.base["left"] = 1500  # far above, but these two are not the ones to blame for that
+    ticks_until(m, lambda: m.calls)
+    assert m.mined() == [2]
+    m.tick(4)
+    assert m.mined() == [] and m.sent == []
+    m.tick(8)
+    [(_, text)] = m.sent
+    assert "no miner runs" in text
+
+
+def test_a_start_needs_room_on_the_other_supply_too(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3, base=1090)  # 1130 with two unused cards: 70 are left
+    warmed_up(m)
+    assert m.mined() == [] and "right has no room" in m.status(0)["why"]
+    assert "1205 W" in m.status(0)["why"]
+    m.base["right"] = 1080
+    m.draws[0] = m.draws[1] = 350.0  # their limit
+    ticks_until(m, lambda: m.calls)
+    m.tick(2)
+    assert m.mined() == [0]  # what that takes there is not in the readings yet
+    m.tick(6)
+    assert m.mined() == [0, 1]
+
+
+def test_the_other_supply_has_to_be_known(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    m.sensor["right"] = {"status": 1}
+    warmed_up(m)
+    assert m.mined() == [] and "right cannot be read" in m.status(0)["why"]
+
+
 def test_the_miners_own_load_is_not_that_of_others(m):
     m.supply("left", 1200, 0, 1)
     warmed_up(m)
@@ -2098,14 +2142,15 @@ def test_a_supply_that_cannot_be_read(m, bad):
     m.tick(2)  # the first bad reading is in
     assert m.calls == [] and supply_of(m)["why"] is None
     m.tick()
-    assert m.calls == ["stop 0: no permit", "stop 1: no permit"]
+    # Those on the other one draw from it, too, through their slots.
+    assert m.calls == [f"stop {minor}: no permit" for minor in range(4)]
     assert supply_of(m)["load"] is None and supply_of(m)["why"]
     m.tick(400)
-    assert m.mined() == [2, 3]
+    assert m.mined() == []
     assert "left cannot be read" in m.status(0)["why"]
     assert m.status()["used"][CARD_0] is None
     [(_, text)] = m.sent
-    assert "left" in text and "card 0, card 1" in text
+    assert "left" in text and "Nothing is mined" in text
     m.sensor.clear()
     m.tick(6)
     assert m.mined() == [0, 1, 2, 3]  # unused for long enough
@@ -2242,6 +2287,19 @@ def test_a_hot_card_has_to_cool_down(m):
     heat(m, 1, temp=69)
     m.tick(2)
     assert m.calls[1:] == ["start 1: mine fake"]
+
+
+def test_a_hot_card_has_to_cool_down_also_after_a_restart(m):
+    m.until_mining()
+    heat(m, 1, temp=90)
+    ticks_until(m, lambda: m.calls)
+    heat(m, 1, temp=75)
+    m.restart()
+    m.tick(210)
+    assert m.mined() == [0, 2, 3] and "75 C" in m.status(1)["why"]
+    heat(m, 1, temp=60)
+    m.tick(12)
+    assert m.mined() == [0, 1, 2, 3]
 
 
 def test_a_card_that_is_hot_again_when_the_ten_minutes_are_over(m):
@@ -2823,7 +2881,7 @@ def test_a_gpu_error_takes_that_card_out(m):
     m.jump(60)
     m.tick(2)
     assert m.calls == ["stop 3: no permit"]
-    assert {f.name for f in (m.state / "gpu-error").iterdir()} == {"3"}
+    assert {f.name for f in (m.state / "gpu-error").iterdir()} == {uuid(LETTERS[3])}
     assert m.status(3)["doing"] == "out" and "79" in m.status(3)["why"]
     m.xid(XID)
     m.jump(3600)
@@ -2843,7 +2901,9 @@ def test_a_gpu_error_lasts_until_it_is_cleared(m):
     m.jump(700)
     m.tick()
     assert "start 3: mine fake" not in m.calls and len(m.calls) == 3
-    (m.state / "gpu-error/3").unlink()  # wangcoin-status --clear-error 3
+    (
+        m.state / "gpu-error" / uuid(LETTERS[3])
+    ).unlink()  # wangcoin-status --clear-error 3
     m.tick(200)
     assert len(m.calls) == 3
     m.tick()
@@ -2935,7 +2995,7 @@ def test_forms_of_an_xid_line(m, form):
     m.xid("NVRM: Xid (PCI:0000:99:00): 79, a card that is not ours")
     m.jump(60)
     m.tick(2)
-    assert {f.name for f in (m.state / "gpu-error").iterdir()} == {"0"}
+    assert {f.name for f in (m.state / "gpu-error").iterdir()} == {CARD_0}
 
 
 def test_how_often_it_reads_the_kernel_log(m):
@@ -2973,6 +3033,62 @@ def test_an_error_after_a_first_read_that_failed(m, restart):
     assert m.status(3)["doing"] == "out"
 
 
+def test_a_gpu_error_stays_with_its_card(m):
+    """After a restart of the host the driver can number the cards in another order."""
+    m.begin()
+    m.xid(XID)
+    m.jump(60)
+    m.tick(2)
+    swap(m, 0, 3)
+    m.restart()
+    m.tick(2)
+    assert m.status(0)["doing"] == "out" and m.status(3)["doing"] == "waiting"
+
+
+def test_a_gpu_error_of_a_card_without_a_uuid_waits_for_it(m):
+    """As after a boot, until something has opened the GPUs."""
+    file = m.p.gpus / f"{SLOTS[3]}.0/information"
+    text = file.read_text()
+    file.write_text(re.sub("GPU-.*", "GPU-????????-????", text))
+    m.begin()
+    m.xid(xid(13))  # what a program causes hides no other
+    m.xid(XID)
+    m.xid(XID)
+    m.xid(f"NVRM: Xid (PCI:{SLOTS[0]}): 79, x")
+    m.jump(60)
+    m.tick(2)
+    assert [f.name for f in (m.state / "gpu-error").iterdir()] == [CARD_0]
+    (m.state / "gpu-error" / CARD_0).unlink()  # wangcoin-status --clear-error 0
+    m.failing = {"-k", "-q"}  # as if the journal could not be read from now on
+    gpus = m.p.gpus.rename(m.p.gpus.with_name("not loaded"))  # by the next controller
+    m.restart()
+    m.tick(2)
+    gpus.rename(m.p.gpus)
+    file.write_text(text)
+    m.tick(20)
+    assert m.status(3)["doing"] == "out"
+    assert sum("card 3" in text for _, text in m.sent) == 1
+    assert m.status(0)["doing"] == "waiting"  # that one is not read again
+
+
+@pytest.mark.parametrize("at_once", [False, True])
+def test_an_error_right_after_the_driver_was_loaded(m, at_once):
+    """The controller was there first, and no sample has succeeded yet."""
+    gpus = m.p.gpus.rename(m.p.gpus.with_name("not loaded"))
+    m.refuses = "nvml: x"
+    m.begin()
+    m.xid(XID)
+    m.jump(60)
+    if at_once:  # the error is read before the driver shows its cards
+        m.tick()
+    gpus.rename(m.p.gpus)
+    m.tick(2)
+    m.refuses = None
+    m.jump(60)
+    m.tick(3)
+    assert m.status(3)["doing"] == "out"
+
+
 def test_a_cleared_error_does_not_come_back_with_a_failed_journal(m):
     m.begin()
     m.xid(XID)
@@ -2980,7 +3096,7 @@ def test_a_cleared_error_does_not_come_back_with_a_failed_journal(m):
     m.tick()
     m.jump(60)
     m.tick()
-    (m.state / "gpu-error/3").unlink()
+    (m.state / "gpu-error" / uuid(LETTERS[3])).unlink()
     m.controller.journal["cursor"] = "damaged"
     m.tick(2, seconds=60)
     assert m.controller.journal["cursor"] is None
@@ -3109,6 +3225,8 @@ def test_an_hour(m):
     assert lines[0] == {
         "hour": HOUR_START,
         "minor": 0,
+        "uuid": CARD_0,
+        "mixed": False,
         "mining_s": 1200,
         "used_s": 900,
         "held_idle_s": 900,
@@ -3187,6 +3305,21 @@ def test_an_hour_that_does_not_fit_on_the_disk(m):
     m.begin()
     m.tick()
     assert [line["minor"] for line in m.hours()[100_000:]] == [0, 1, 2, 3]
+
+
+def test_a_number_that_is_another_card_after_a_restart(m):
+    """The time of the card before is not counted for the new one."""
+    m.begin()
+    m.tick(100)
+    m.controller.hour["cards"]["0"]["uuid"] = "GPU-of-somebody"
+    m.tick(2)
+    line = m.status()["hour"]["cards"]["0"]
+    assert line["uuid"] == CARD_0 and line["idle_s"] <= 6 and line["mixed"]
+    line = m.status()["hour"]["cards"]["1"]
+    assert line["idle_s"] > 200 and not line["mixed"]
+    m.jump(3600)
+    m.tick(2)
+    assert [line["mixed"] for line in m.hours()[:4]] == [True, False, False, False]
 
 
 def test_a_restart_after_the_hour(m):

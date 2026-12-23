@@ -218,6 +218,20 @@ def _counted(hours: list[dict]) -> tuple[set[int], int]:
     return counted, row
 
 
+def present_cards(hours: list[dict], status: dict) -> dict[int, str | None]:
+    """The number of each card -> its UUID, from the last hours and the status.json of the
+    controller. After a restart of the host the driver may number them in another order;
+    the pool knows them by number only."""
+    known = {line["minor"]: line.get("uuid") for line in hours}
+    now = {int(n): card.get("uuid") for n, card in status.get("cards", {}).items()}
+    return known | {number: uuid for number, uuid in now.items() if uuid}
+
+
+def of_present_cards(hours: list[dict], uuids: dict[int, str | None]) -> list[dict]:
+    """Without the hours in which a number was another card's."""
+    return [line for line in hours if line.get("uuid") == uuids[line["minor"]]]
+
+
 def work(profile: dict, hours: list[dict], samples: list[dict]) -> list[Work]:
     """The hours that count and in which nothing but this profile ran, newest first."""
     marks = {}  # the first sample of each hour of the clock
@@ -234,6 +248,8 @@ def work(profile: dict, hours: list[dict], samples: list[dict]) -> list[Work]:
         if line["hour"] not in counted or not {number, number + 1} <= marks.keys():
             continue
         if not line["mining_s"] or lines[line["hour"], line["minor"]] > 1:
+            continue
+        if line.get("mixed"):
             continue
         before, after = marks[number], marks[number + 1]
         ran = after["ran"]
@@ -280,6 +296,7 @@ def blank() -> dict:
         # and in memory.json:
         "answers": {},  # source -> its last good answer
         "running": dict(NOBODY),
+        "uuids": {},  # number of a card -> its UUID
         "decided": 0.0,  # when
         "mined": None,  # the last coin that was
         "accounts": {},  # coin -> first_key() of its address, since when, last balance
@@ -331,6 +348,13 @@ class Market:
             for name, entry in memory["trials"].items()
             if name.partition(" ")[0] in self.profiles
         }
+        uuids = {str(n): uuid for n, uuid in facts["uuids"][0].items()}
+        for card in uuids:
+            if uuids[card] != memory["uuids"].get(card):  # that was about another card
+                for name in [name for name in self.trials if name.endswith(f" {card}")]:
+                    del self.trials[name]
+                memory["mining"].pop(card, None)
+        memory["uuids"] |= uuids
         for entry in self.trials.values():
             entry["at"] = min(now, entry["at"])  # the clock may have been set back
         if _age(now, memory["decided"]) > VALID_S:  # nothing has run lately
@@ -1211,12 +1235,15 @@ def run(root: Path, now: float) -> dict:
     current = abs(moment - status.get("time", -math.inf)) <= 60
     doing = status.get("cards", {}) if current else {}
     hours = [line for _, line in _lines(control / "hours.jsonl", "hour")]
+    hours = [line for line in hours if _age(now, line["hour"]) <= 8 * DAY]
+    uuids = present_cards(hours, status)  # however old, it is newer than any hour
     local = {
         "profiles": profiles,
         "cards": sorted(int(file.name) for file in (state / "cards").glob("[0-9]*")),
         "rates": _load(control / "rates.json", {}),
         "bench": _load(control / "bench.json", []),
-        "hours": [line for line in hours if _age(now, line["hour"]) <= 8 * DAY],
+        "hours": of_present_cards(hours, uuids),
+        "uuids": uuids,
         "doing": {int(n): card.get("doing") for n, card in doing.items()},
         "key": kraken is not None,
     }

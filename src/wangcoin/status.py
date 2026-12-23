@@ -43,7 +43,7 @@ from wangcoin.controller import (
     used_reason,
     wolf_registered,
 )
-from wangcoin.market import booked, work
+from wangcoin.market import booked, of_present_cards, present_cards, work
 
 DAY = 86400
 ZEROS = "GPU-" + "-".join("0" * length for length in (8, 4, 4, 4, 12))
@@ -113,13 +113,14 @@ def read(p: Paths, profiles: Path, now: float) -> dict:
     samples = [sample for sample in samples if sample["time"] <= now]
     mined = _mined_today(hours, status.get("hour"), now)
     profile = _last_profile(samples, profiles)
-    credited = _credited(profile, hours, samples, now)
+    uuids = present_cards(hours, status)
+    credited = _credited(profile, of_present_cards(hours, uuids), samples, now)
     benchmark = _load(state / "rates.json").get(profile.get("name"), {})
 
     def reserved(where: str) -> list[str]:
         return [_words(hold) for hold in holds(p, where) if counts(p, hold)]
 
-    cards = {}
+    cards, uuids = {}, {minor: uuid for uuid, minor in gpu_minors(p).items()}
     for minor in sorted(int(file.name) for file in (p.state / "cards").glob("[0-9]*")):
         entry = {"doing": "off", "why": "", "profile": None}
         if runs:
@@ -127,7 +128,7 @@ def read(p: Paths, profiles: Path, now: float) -> dict:
             entry |= status["cards"].get(str(minor), {})
         elif populated(p, f"/wangcoin.slice/{miner_unit(minor)}") is not False:
             entry["why"] = "its miner has not ended, or nobody can tell"
-        mark = state / f"gpu-error/{minor}"
+        mark = state / f"gpu-error/{uuids.get(minor)}"
         error = [f"GPU error: {' '.join(_text(mark))}"] if mark.exists() else []
         cards[minor] = entry | {
             "notes": error + reserved(str(minor)),
@@ -539,7 +540,11 @@ def _is_locked(p: Paths, minor: str) -> bool:
 
 
 def clear_error(p: Paths, minor: str) -> int:
-    mark = p.state / "state/gpu-error" / minor
+    uuids = {str(number): uuid for uuid, number in gpu_minors(p).items()}
+    if minor not in uuids:
+        print(f"the driver lists no card {minor}, or does not say its UUID yet")
+        return 1
+    mark = p.state / "state/gpu-error" / uuids[minor]
     if not mark.exists():
         print(f"card {minor} has no GPU error")
         return 1

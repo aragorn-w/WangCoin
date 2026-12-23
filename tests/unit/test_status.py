@@ -455,7 +455,7 @@ def test_same_words_as_the_controller(files):
 
 @pytest.mark.parametrize("runs", [True, False])
 def test_gpu_error(files, runs):
-    (files.state / "gpu-error/3").write_text("Xid 79\n")
+    (files.state / f"gpu-error/{CARD[3]}").write_text("Xid 79\n")
     out = {"doing": "out", "why": "GPU error: Xid 79", "idle_s": 0, "profile": None}
     files.controller(age=2 if runs else 99, cards={"3": out})
     text = status.render(files.read())
@@ -838,9 +838,9 @@ def test_wrong_usage(files, capsys, argv):
 
 def test_clear_error(files, capsys):
     for minor in (2, 3):
-        (files.state / f"gpu-error/{minor}").write_text("Xid 79\n")
+        (files.state / f"gpu-error/{CARD[minor]}").write_text("Xid 79\n")
     assert main(files, "--clear-error", "3") == 0
-    assert os.listdir(files.state / "gpu-error") == ["2"]
+    assert os.listdir(files.state / "gpu-error") == [CARD[2]]
     assert capsys.readouterr().out == (
         "card 3: cleared Xid 79. The card is mined on once it has been unused for ten "
         "minutes.\n"
@@ -970,7 +970,7 @@ def both(ask, request):
 def test_free_beside_miners(ask):
     """Mined on, waiting for its ten minutes, or out after a GPU error: only miners care."""
     ask.miner(0)
-    (ask.files.state / "gpu-error/3").write_text("Xid 79\n")
+    (ask.files.state / f"gpu-error/{CARD[3]}").write_text("Xid 79\n")
     ask.controller(n2="process 71 uses it")
     with ask.host.locked(ask.p.state / "cards/0"):  # as its miner does
         assert ask.cards() == [0, 1, 3]

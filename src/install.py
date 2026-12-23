@@ -21,7 +21,7 @@ supplies   the power supplies: [{"name": "left", "sensor": "/sys/.../power1_inpu
            that is over `watts`, and start as far as there is room. Every card is in one
            supply. With [] nobody watches the power
 And three that may be left out:
-quiet      from when to when alerts wait: ["21:00", "07:00"]
+quiet      from when to when alerts wait, ten hours at most: ["21:00", "07:00"]
 zone       the time zone of `quiet` and of the times in alerts, such as "Europe/Paris";
            else that of the host
 ready      a file below /run that the host writes once its own checks after a start have
@@ -370,6 +370,11 @@ class Installer:
         good = isinstance(hours, list) and len(hours) == 2 and hours[0] != hours[1]
         if not good or not all(re.fullmatch(clock, hour) for hour in hours):
             raise Refused(f'{hours!r} is not like ["21:00", "07:00"]')
+        begin, end = (int(hour[:2]) * 60 + int(hour[3:]) for hour in hours)
+        if (end - begin) % (24 * 60) > 10 * 60:
+            raise Refused(
+                "at most ten hours: the market job drops an alert after twelve"
+            )
 
     @staticmethod
     def _ready(file: str) -> None:

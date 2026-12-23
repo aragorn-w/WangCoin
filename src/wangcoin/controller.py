@@ -843,7 +843,9 @@ class Controller:
         if len(supply.loads) < READINGS:
             return f"the load of {supply} is not known yet"
         # Every miner may still go up to the limit of its card; one that is on another
-        # supply takes no more than SLOT_W of that from here. One that is getting ready
+        # supply takes no more than SLOT_W of that from here. (At its limit it could still
+        # take more through the slot and less through its cables. That is left to the
+        # reserve between `watts` and what the supply can give.) One that is getting ready
         # draws little, so its lowest draw counts. In the first seconds none does: a
         # sample can already show what the load does not show yet.
         most = max(supply.loads) + more
@@ -1033,14 +1035,17 @@ class Controller:
             minor = self.slots.get(slot)
             if minor not in self.cards:
                 continue
-            mark = self.state / "gpu-error" / self.cards[minor].uuid
+            uuid = self.cards[minor].uuid
+            mark = self.state / "gpu-error" / uuid
             if may_exist(mark):
                 continue
             _write(mark, f"Xid {number}\n")
+            # By its UUID, as a restart comes before that and can change the numbers.
+            short = uuid.removeprefix("GPU-")[:8]
             self.alert(
-                f"gpu-error-{minor}-{self.wall():.0f}",
-                f"card {minor}: GPU error, Xid {number}. It does not mine until "
-                f"`wangcoin-status --clear-error {minor}`.",
+                f"gpu-error-{uuid}-{self.wall():.0f}",
+                f"card {minor} ({short}): GPU error, Xid {number}. It does not mine "
+                f"until `wangcoin-status --clear-error {short}`.",
             )
 
     # What should run

@@ -1064,7 +1064,9 @@ def test_a_number_that_was_another_card():
     # before the first hour after a restart is over, the controller knows it already
     cards = {"0": {"uuid": "B"}, "1": {"uuid": "A"}, "2": {"doing": "off"}}
     assert left(hours[:4], {"cards": cards}) == []
-    old = [{"hour": 0, "minor": 0}]  # by an earlier version
+    twice = [hours[4], hours[4] | {"uuid": "A"}, hours[5]]  # the clock was set back
+    assert left(twice) == [hours[5]]
+    old = [{"hour": -1, "minor": 0}]  # by an earlier version
     assert left(old) == old
     assert left(old + hours[:4]) == hours[:4]
 

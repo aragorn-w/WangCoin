@@ -228,8 +228,15 @@ def present_cards(hours: list[dict], status: dict) -> dict[int, str | None]:
 
 
 def of_present_cards(hours: list[dict], uuids: dict[int, str | None]) -> list[dict]:
-    """Without the hours in which a number was another card's."""
-    return [line for line in hours if line.get("uuid") == uuids[line["minor"]]]
+    """Without the hours in which a number was another card's, or that are there twice
+    because the clock was set back."""
+    lines = Counter((line["hour"], line["minor"]) for line in hours)
+    return [
+        line
+        for line in hours
+        if line.get("uuid") == uuids[line["minor"]]
+        and lines[line["hour"], line["minor"]] == 1
+    ]
 
 
 def work(profile: dict, hours: list[dict], samples: list[dict]) -> list[Work]:

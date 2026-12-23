@@ -847,6 +847,35 @@ def test_clear_error(files, capsys):
     )
     assert main(files, "--clear-error", "3") == 1
     assert capsys.readouterr().out == "card 3 has no GPU error\n"
+    assert main(files, "--clear-error", "9") == 1
+    assert "lists no card 9" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("form", ["{}", "GPU-{}"])
+def test_clear_the_error_of_a_card_by_its_uuid(files, capsys, form):
+    """Also of one that the driver does not list any more."""
+    for name in (CARD[2], uuid("e")):
+        (files.state / f"gpu-error/{name}").write_text("Xid 79\n")
+    assert main(files, "--clear-error", form.format("e" * 8)) == 0
+    assert "cleared Xid 79" in capsys.readouterr().out
+    assert os.listdir(files.state / "gpu-error") == [CARD[2]]
+    assert main(files, "--clear-error", form.format("e" * 8)) == 1
+    assert main(files, "--clear-error", form.format(CARD[2][4:12])) == 0
+
+
+def test_clear_the_error_of_one_of_two_cards_that_begin_alike(files, capsys):
+    """The other one, without an error, is listed by the driver."""
+    (files.state / f"gpu-error/{CARD[2][:-1]}1").write_text("Xid 79\n")
+    assert main(files, "--clear-error", CARD[2][4:12]) == 1
+    assert "more than one UUID" in capsys.readouterr().out
+    assert len(os.listdir(files.state / "gpu-error")) == 1
+
+
+@pytest.mark.parametrize("card", ["", "x", "1234567x", "*", "GPU-", "GPU-1234", "../x"])
+def test_clear_the_error_of_no_card(files, card):
+    with pytest.raises(SystemExit) as end:
+        main(files, "--clear-error", card)
+    assert end.value.code == 64
 
 
 @pytest.mark.parametrize("installed", [True, False])

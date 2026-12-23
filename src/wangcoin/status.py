@@ -539,19 +539,27 @@ def _is_locked(p: Paths, minor: str) -> bool:
     return not miner and not lock_is_free(p.state / "cards" / minor)
 
 
-def clear_error(p: Paths, minor: str) -> int:
-    uuids = {str(number): uuid for uuid, number in gpu_minors(p).items()}
-    if minor not in uuids:
-        print(f"the driver lists no card {minor}, or does not say its UUID yet")
+def clear_error(p: Paths, card: str) -> int:
+    """`card`: its number, or the beginning of its UUID with or without GPU-."""
+    folder, listed = p.state / "state/gpu-error", gpu_minors(p)
+    uuid = f"GPU-{card.removeprefix('GPU-')}"
+    if card.isdigit() and len(card) < 8:
+        uuids = {str(number): uuid for uuid, number in listed.items()}
+        if card not in uuids:
+            print(f"the driver lists no card {card}, or does not say its UUID yet")
+            return 1
+        uuid = uuids[card]
+    known = {*listed, *(file.name for file in folder.iterdir())}
+    if len(fits := [name for name in known if name.startswith(uuid)]) > 1:
+        print(f"{card} is the beginning of more than one UUID")
         return 1
-    mark = p.state / "state/gpu-error" / uuids[minor]
-    if not mark.exists():
-        print(f"card {minor} has no GPU error")
+    if not fits or not (mark := folder / fits[0]).exists():
+        print(f"card {card} has no GPU error")
         return 1
     text = " ".join(_text(mark))
     mark.unlink()
     print(
-        f"card {minor}: cleared {text}. The card is mined on once it has been unused for "
+        f"card {card}: cleared {text}. The card is mined on once it has been unused for "
         "ten minutes."
     )
     return 0
@@ -581,7 +589,9 @@ def main(
     options.add_argument(
         "--clear-error",
         metavar="CARD",
-        help="let a card mine again that was taken out after a GPU error",
+        help="let a card mine again that was taken out after a GPU error. CARD is its "
+        "number, or the first 8 characters of its UUID, as in the alert: after a restart "
+        "of the host the numbers can be others",
     )
     options.add_argument(
         "--free",
@@ -609,8 +619,12 @@ def main(
     drop, clear = args.release, args.clear_error
     if drop and (len(drop) > 2 or not re.fullmatch("[0-9]+|maintenance", drop[0])):
         parser.error("--release takes the number of a card and at most one name")
-    if clear is not None and not re.fullmatch("[0-9]+", clear):
-        parser.error("--clear-error takes the number of a card")
+    if clear is not None and not re.fullmatch("[0-9]{1,7}", clear):
+        begin = clear.removeprefix("GPU-")
+        if len(begin) < 8 or not _begins_a_uuid(f"GPU-{begin}"):
+            parser.error(
+                "--clear-error takes a card's number, or 8 characters of its UUID"
+            )
     if not all(map(_begins_a_uuid, args.free or ())):
         parser.error("--free takes UUIDs of cards: GPU-...")
 

@@ -73,9 +73,9 @@ OPTIONS = {
 # Two miners have more, which the owner agreed to. KRig: while it cannot reach its maker's
 # fee server, the card stands idle for longer than the fee would have taken. OneZeroMiner
 # begins to mine only once it is connected to one of its maker's fee pools. It looks for
-# 16 names in turn, seen on the host on 2026-12-23; these two are public Pearl pools among
-# them, with all the ports for Pearl that they name. After a watched run only what it
-# uses is to stay.
+# 16 names in turn, seen on the host on 2026-12-23. All five starts connected to this one
+# within half a minute; two more that were open as well (Kryptex, ports 7048 and 8048)
+# were not used.
 ENDPOINTS = {
     "fake": {"fake": "one.one.one.one:443"},
     "pearl-lucky-bzminer": {"luckypool": "pearl-us-west.luckypool.io:3360"},
@@ -86,8 +86,6 @@ ENDPOINTS = {
     "pearl-lucky-onezerominer": {
         "luckypool": "pearl-us-west.luckypool.io:3360",
         "ozm-fee-hero": "hk.pearl.herominers.com:1200",
-        "ozm-fee-kryptex": "prl.kryptex.network:7048",
-        "ozm-fee-kryptex-tls": "prl.kryptex.network:8048",
     },
 }
 

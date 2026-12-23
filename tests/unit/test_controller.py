@@ -365,6 +365,8 @@ class Machine:
         self.hanging = set()  # "systemctl", "journalctl"
         self.failing = set()  # "show", "stop", "start"
         self.unmet = set()  # cards whose miner does not start: "Dependency failed"
+        self.bound = {}  # card -> the host's service that a drop-in binds its miner to
+        self.unshown = set()  # units of which `systemctl show` prints nothing
         self.lingering = set()  # cards whose network outlives its miner and every stop
         self.stuck = set()  # cards whose miner cannot be killed
         self.gpus = {uuid(letter): gpu() for letter in LETTERS.values()}
@@ -456,6 +458,16 @@ class Machine:
     def network(self, minor):
         return self.unit(f"wangcoin-net@{minor}.service")
 
+    def shown(self, name):
+        """What `systemctl show` prints of a unit: of a miner's, also what it is bound
+        to by its file and by a drop-in of the host."""
+        unit = self.unit(name)
+        if miner := re.fullmatch(r"wangcoin-miner@(\d+)\.service", name):
+            n = int(miner[1])
+            bound = f"wangcoin.service wangcoin-net@{n}.service {self.bound.get(n, '')}"
+            unit = unit | {"BindsTo": bound.strip()}
+        return "\n".join(map("=".join, unit.items()))
+
     def populate(self, minor, *pids):
         self.pids[minor] = set(pids)
         folder = self.host.cgroup(f"/wangcoin.slice/{miner_unit(minor)}", bool(pids))
@@ -519,7 +531,7 @@ class Machine:
             units += [x for x in argv if x.endswith(".socket") and "*" not in x]
             for name in self.units:  # a pattern finds only loaded units
                 units += [name for p in patterns if fnmatch(name, p)]
-            blocks = ("\n".join(map("=".join, self.unit(u).items())) for u in units)
+            blocks = (self.shown(u) for u in units if u not in self.unshown)
             return SimpleNamespace(returncode=0, stdout="\n\n".join(blocks) + "\n")
         assert "--no-block" in argv
         for unit in units:
@@ -2160,7 +2172,9 @@ def test_ended_with_0(m):
     assert m.controller.cards[0].fails == 1 and not m.controller.cards[0].running
 
 
-@pytest.mark.parametrize("what", ["net", "socket", "journal", "start", "kept"])
+@pytest.mark.parametrize(
+    "what", ["net", "socket", "journal 0", "journal 1", "start", "kept"]
+)
 def test_a_start_that_never_ran(m, what):
     """What a miner needs has failed; systemd did not take the start; or the unit still
     shows its run before."""
@@ -2184,8 +2198,8 @@ def test_a_start_that_never_ran(m, what):
         m.network(0)["ActiveState"] = "failed"
     if what == "socket":
         m.unit(f"wangcoin-fwd-pool@{0}.socket")["ActiveState"] = "failed"
-    if what == "journal":
-        m.unit(controller.JOURNAL[1])["ActiveState"] = "failed"
+    if what.startswith("journal"):
+        m.unit(controller.JOURNAL[int(what[-1])])["ActiveState"] = "failed"
     m.tick()
     assert m.residue(0) == "none\n"
     for _ in range(2):
@@ -2194,6 +2208,466 @@ def test_a_start_that_never_ran(m, what):
     m.tick()
     assert m.controller.cards[0].fails == 3
     assert len(m.sent) == 1 and "does not start" in m.sent[0][1]
+
+
+# Controller: a service of the host that a drop-in binds the miners to
+
+NEED = "example.service"
+
+
+def shows(m):
+    return [argv for argv in m.commands if argv[1] == "show"]
+
+
+def logged(capsys):
+    """The log lines since the last call."""
+    return capsys.readouterr().err.splitlines()
+
+
+def never_ran(m, state, ran_before=False):
+    """The miner of card 0 is bound to a service of the host that is in `state`, and its
+    start ends as in left_up(): in a unit that systemd has never run, as after a boot,
+    or in one that still shows its run before."""
+    if ran_before:
+        m.miner(0).update(
+            ActiveState="failed",
+            InvocationID="5" * 32,
+            ExecMainCode="1",
+            ExecMainStatus="1",
+        )
+    m.bound = {0: NEED}
+    if state == "not shown":
+        m.unshown = {NEED}
+    else:
+        m.unit(NEED)["ActiveState"] = state
+    left_up(m)
+
+
+def next_try(m):
+    """From the tick that saw a start of left_up() end: the controller's ask ends the
+    network, the next start comes ten unused minutes later, and its end is seen."""
+    m.tick(5)
+    assert m.network(0)["ActiveState"] == "inactive"
+    m.jump(582)
+    m.tick(2)
+
+
+def test_without_such_a_service_the_command_has_only_three_more_properties(m):
+    m.begin()
+    m.tick(2)
+    names = []
+    for n in range(4):
+        names += [miner_unit(n), f"wangcoin-net@{n}.service"]
+        names += [f"wangcoin-fwd-*@{n}.socket"]
+    keys = "Id,ActiveState,Job,InvocationID,ExecMainCode,ExecMainStatus,Result"
+    keys += ",Requires,Requisite,BindsTo"
+    command = ("systemctl", "show", "-p", keys, *names, *controller.JOURNAL)
+    assert shows(m) == [command] * 3
+
+
+def test_such_a_service_is_asked_about_from_the_next_tick_on(m):
+    m.bound = dict.fromkeys(LETTERS, NEED)
+    m.begin()
+    m.tick(2)
+    first, *later = shows(m)
+    assert NEED not in first and later == [(*first, NEED)] * 2  # once for all cards
+    m.bound = {}
+    m.tick(2)
+    assert shows(m)[-1] == first  # and no longer, once no unit names it
+
+
+def test_only_services_that_are_not_wangcoins_own_are_asked_about(m):
+    """And none whose name systemctl could take for an option or a pattern."""
+    learned = ("D:e_.f.service", "a.service", rf"b\x2dc@{1}.service")
+    no_services = ["-.mount", "x.target", "wangcoin.slice", controller.JOURNAL[0]]
+    no_services += ["x.mount", "x.slice", "x.socket"]
+    odd = ["-x.service", "--all.service", "y*.service", "z?.service", "[w].service"]
+    odd += ["u;t.service", "\u00fc.service", "[v.service", "s.service*", '"-q.service"']
+    # As systemctl shows a name that has a backslash: in quotes, the backslash doubled.
+    shown = '"' + learned[2].replace("\\", "\\\\") + '"'
+    m.miner(0)["Requires"] = " ".join([*no_services, learned[1]])
+    m.miner(0)["Requisite"] = " ".join([*odd, shown])
+    m.bound = {0: f"wangcoin-market.service {learned[0]}"}
+    m.begin()
+    m.tick(2)
+    first, *later = shows(m)
+    assert later == [(*first, *learned)] * 2
+
+
+@pytest.mark.parametrize("ran_before", [False, True])
+@pytest.mark.parametrize(
+    "state", ["failed", "activating", "inactive", "deactivating", "not shown"]
+)
+def test_a_start_that_never_ran_while_its_host_service_is_not_up(
+    m, capsys, state, ran_before
+):
+    never_ran(m, state, ran_before)
+    lines = logged(capsys)
+    assert f"card 0: its start never ran: {NEED} is {state}" in lines
+    assert "card 0: `mine fake` ended with 256" in lines
+    assert m.controller.cards[0].fails == 1
+
+
+@pytest.mark.parametrize("ran_before, code", [(False, 0), (True, 256)])
+def test_with_its_host_service_up_such_a_start_counts_as_without_one(
+    m, capsys, ran_before, code
+):
+    never_ran(m, "active", ran_before)
+    lines = logged(capsys)
+    assert f"card 0: `mine fake` ended with {code}" in lines
+    assert not any("never ran" in line for line in lines)
+
+
+@pytest.mark.parametrize("down, up", [(NEED, "other.service"), ("other.service", NEED)])
+def test_one_of_two_host_services_that_is_not_up_is_enough(m, capsys, down, up):
+    """And the log line names only that one."""
+    m.bound = {0: f"{NEED} other.service"}
+    m.unit(down)["ActiveState"] = "failed"
+    m.unit(up)["ActiveState"] = "active"
+    left_up(m)
+    lines = logged(capsys)
+    assert f"card 0: its start never ran: {down} is failed" in lines
+    assert "card 0: `mine fake` ended with 256" in lines
+
+
+def test_without_its_permit_such_a_start_stays_a_refusal(m, capsys):
+    m.bound = {0: NEED}
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.decide(cards=[0])
+    m.begin()
+    m.tick()
+    m.start = lambda minor: (m.p.run / f"permit/{minor}").unlink()
+    m.jump(597)
+    m.tick(2)
+    lines = logged(capsys)
+    assert "card 0: `mine fake` ended with 77" in lines
+    assert not any("never ran" in line for line in lines)
+    assert m.controller.cards[0].fails == 0
+
+
+@pytest.mark.parametrize("status, code", [(1, 1), ("KILL", -9)])
+def test_a_miner_that_ran_ends_with_its_own_status_whatever_that_service_does(
+    m, capsys, status, code
+):
+    m.bound = dict.fromkeys(LETTERS, NEED)
+    m.unit(NEED)["ActiveState"] = "active"
+    m.until_mining()
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.ends(0, status)
+    m.tick()
+    lines = logged(capsys)
+    assert f"card 0: `mine fake` ended with {code}" in lines
+    assert not any("never ran" in line for line in lines)
+
+
+def test_a_miner_that_was_seen_running_ends_with_0_whatever_that_service_does(
+    m, capsys
+):
+    """Systemd has then forgotten the unit, as it has one that never ran. The controller
+    has seen the miner in its cgroup: so this is a run that ended with 0."""
+    m.bound = dict.fromkeys(LETTERS, NEED)
+    m.unit(NEED)["ActiveState"] = "active"
+    m.until_mining()
+    m.tick()  # sees the miners in their cgroups
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.ends(0, 0)
+    m.tick()
+    lines = logged(capsys)
+    assert "card 0: `mine fake` ended with 0" in lines
+    assert not any("never ran" in line for line in lines)
+
+
+def test_what_another_unit_than_a_miners_requires_is_not_asked_about(m):
+    m.network(0)["Requires"] = m.unit(controller.JOURNAL[0])["BindsTo"] = NEED
+    m.begin()
+    m.tick(3)
+    assert not any(NEED in argv for argv in shows(m))
+
+
+def test_a_miner_that_was_seen_has_run_even_if_its_start_seemed_to_fail(m, capsys):
+    """A start command can end with an error after systemd has taken it. Systemd
+    forgets a run that ended with 0: what was seen tells it from a start that never
+    ran."""
+    m.decide(cards=[0])
+    m.begin()
+    m.tick()
+    real = m.run
+
+    def lost(argv, **more):
+        done = real(argv, **more)
+        if argv[1] == "start":
+            return SimpleNamespace(returncode=1, stdout="", stderr="no answer")
+        return done
+
+    m.run = lost
+    m.jump(600)
+    m.tick(2)  # the start, and a tick that sees the miner
+    assert m.pids[0] and not m.controller.queued[0]
+    m.run = real
+    m.ends(0, 0)
+    m.tick()
+    assert "card 0: `mine fake` ended with 0" in logged(capsys)
+
+
+def test_a_miner_whose_unit_was_shown_running_has_run(m, capsys):
+    """Its unit was active in a new invocation, and its cgroup, read a moment later,
+    was empty already."""
+    m.bound = {0: NEED}
+    m.unit(NEED)["ActiveState"] = "active"
+    m.decide(cards=[0])
+    m.begin()
+    m.tick()
+    m.jump(600)
+    m.tick()  # the start
+    assert m.pids[0]
+    real = m.run
+
+    def ends_after_show(argv, **more):
+        done = real(argv, **more)
+        if argv[1] == "show" and m.pids.get(0):
+            m.ends(0, 0)
+        return done
+
+    m.run = ends_after_show
+    m.tick()
+    m.run = real
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.tick()
+    assert "card 0: `mine fake` ended with 0" in logged(capsys)
+
+
+def test_a_miner_whose_unit_was_shown_ending_after_a_run_has_run(m, capsys):
+    """Its main process had ended with 0 in a new invocation, the unit was not at rest
+    yet, and the cgroup was empty: that is all that was ever shown of it."""
+    m.bound = {0: NEED}
+    m.unit(NEED)["ActiveState"] = "active"
+    m.decide(cards=[0])
+    m.begin()
+    m.tick()
+    m.jump(600)
+    m.start = lambda minor: None  # so that the unit is first shown in the next tick
+    m.tick()
+    m.miner(0).update(
+        ActiveState="deactivating",
+        InvocationID="7" * 32,
+        ExecMainCode="1",
+        ExecMainStatus="0",
+    )
+    m.tick()
+    del m.units[miner_unit(0)]  # systemd forgets it
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.tick()
+    assert "card 0: `mine fake` ended with 0" in logged(capsys)
+
+
+def test_a_miner_that_was_only_seen_in_its_cgroup_has_run(m, capsys):
+    """In a tick in which systemd showed nothing."""
+    m.bound = {0: NEED}
+    m.unit(NEED)["ActiveState"] = "active"
+    m.decide(cards=[0])
+    m.begin()
+    m.tick()
+    m.jump(600)
+    m.tick()  # the start
+    assert m.pids[0]
+    m.failing = {"show"}
+    m.tick()  # sees the miner in its cgroup, and nothing of its unit
+    m.failing = set()
+    m.ends(0, 0)
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.tick()
+    assert "card 0: `mine fake` ended with 0" in logged(capsys)
+
+
+def test_a_unit_that_was_only_shown_starting_has_not_run(m, capsys):
+    """A new invocation alone is no run: its main process was not there yet."""
+    m.bound = {0: NEED}
+    m.unit(NEED)["ActiveState"] = "active"
+    m.decide(cards=[0])
+    m.begin()
+    m.tick()
+    m.jump(600)
+    m.start = lambda minor: None  # so that the unit is first shown in the next tick
+    m.tick()
+    m.miner(0).update(ActiveState="activating", InvocationID="7" * 32)
+    m.tick()
+    del m.units[miner_unit(0)]  # systemd forgets it
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.tick()
+    assert "card 0: `mine fake` ended with 256" in logged(capsys)
+
+
+@pytest.mark.parametrize("kind", ["network", "socket"])
+def test_what_another_card_needs_does_not_count_for_a_card(m, capsys, kind):
+    """Card 1's failed network or forwarder is not why card 0's start never ran."""
+    name = {
+        "network": f"wangcoin-net@{1}.service",
+        "socket": f"wangcoin-fwd-pool@{1}.socket",
+    }
+    m.unit(name[kind])["ActiveState"] = "failed"
+    left_up(m)
+    assert "card 0: `mine fake` ended with 0" in logged(capsys)
+
+
+def test_each_card_has_host_services_of_its_own(m):
+    other = "other.service"
+    m.bound = {0: NEED, 1: other}
+    m.begin()
+    m.tick(2)
+    assert NEED in shows(m)[-1] and other in shows(m)[-1]
+    m.bound = {1: other}
+    m.tick(2)
+    assert NEED not in shows(m)[-1] and other in shows(m)[-1]
+
+
+def test_each_card_says_once_what_keeps_its_start_from_running(m, capsys):
+    m.bound = {0: NEED, 1: NEED}
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.decide(cards=[0, 1])
+    m.unmet = {0, 1}
+    m.begin()
+    m.tick()
+    m.jump(597)
+    m.tick(2)  # the starts, and their end
+    next_try(m)
+    assert [m.controller.cards[n].fails for n in (0, 1)] == [2, 2]
+    lines = logged(capsys)
+    for n in (0, 1):
+        assert lines.count(f"card {n}: its start never ran: {NEED} is failed") == 1
+
+
+def test_a_miner_that_was_never_seen_counts_as_kept_out_while_that_service_is_down(
+    m, capsys
+):
+    """Even if it ran and ended with 0 within a tick: systemd has forgotten it, and
+    nothing here can tell. It is a failure that came at once either way."""
+    m.bound = {0: NEED}
+    m.decide(cards=[0])
+    m.begin()
+    m.tick()
+    m.jump(600)
+    m.tick()  # the start
+    assert m.pids[0]
+    m.ends(0, 0)  # before any tick has seen it
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.tick()
+    assert "card 0: `mine fake` ended with 256" in logged(capsys)
+    assert m.controller.cards[0].fails == 1
+
+
+@pytest.mark.parametrize("need", [NEED, f"x-wangcoin-net@{0}.service"])
+def test_the_host_service_of_one_card_does_not_count_for_another(m, capsys, need):
+    """Nor as that card's own network, with whose name its name ends."""
+    m.bound = {1: need}
+    m.unit(need)["ActiveState"] = "failed"
+    left_up(m)
+    assert need in shows(m)[-1]
+    lines = logged(capsys)
+    assert "card 0: `mine fake` ended with 0" in lines
+    assert not any("never ran" in line for line in lines)
+
+
+@pytest.mark.parametrize("state", ["activating", "failed"])
+def test_the_third_start_that_such_a_service_keeps_from_running_alerts(m, state):
+    """After a boot systemd has never run the miner's unit: by that unit alone, such a
+    start cannot be told from a run that ended with 0."""
+    never_ran(m, state)
+    for fails in (2, 3):
+        next_try(m)
+        assert m.controller.cards[0].fails == fails
+    assert m.calls == ["stop 0: no permit", "start 0: mine fake"] * 2
+    assert m.sent == []
+    m.tick()
+    ((_, text),) = m.sent
+    assert "card 0 does not mine: 3 failures in a row" in text
+    assert "its service does not start" in text
+
+
+def test_one_log_line_names_the_card_the_service_and_its_state(m, capsys):
+    """Not again for the next start while that state is the same."""
+    line = f"card 0: its start never ran: {NEED} is "
+    never_ran(m, "activating")
+    assert logged(capsys).count(line + "activating") == 1
+    next_try(m)
+    assert m.controller.cards[0].fails == 2
+    assert not any(NEED in text for text in logged(capsys))
+    m.unit(NEED)["ActiveState"] = "failed"  # systemd has given up
+    next_try(m)
+    assert logged(capsys).count(line + "failed") == 1
+
+
+def test_that_line_comes_again_after_a_start_that_the_service_did_not_keep_out(
+    m, capsys
+):
+    """Also one that never ran, with the service up at that time."""
+    line = f"card 0: its start never ran: {NEED} is failed"
+    never_ran(m, "failed")
+    assert logged(capsys).count(line) == 1
+    m.unit(NEED)["ActiveState"] = "active"
+    next_try(m)
+    assert not any(NEED in text for text in logged(capsys))
+    m.unit(NEED)["ActiveState"] = "failed"
+    next_try(m)
+    assert logged(capsys).count(line) == 1
+
+
+def test_that_line_comes_again_after_a_run(m, capsys):
+    line = f"card 0: its start never ran: {NEED} is failed"
+    never_ran(m, "failed")
+    assert line in logged(capsys)
+    m.unmet = set()
+    m.tick(5)
+    m.jump(582)
+    m.tick()
+    assert m.pids[0]
+    m.tick()  # sees the miner in its cgroup
+    m.ends(0, 0)
+    m.tick()
+    m.unmet = {0}
+    m.jump(597)
+    m.tick(2)
+    assert m.calls[-1] == "start 0: mine fake" and not m.controller.cards[0].running
+    lines = logged(capsys)
+    assert "card 0: `mine fake` ended with 0" in lines  # the run that was seen
+    assert "card 0: `mine fake` ended with 256" in lines  # the next start was not
+    assert lines.count(line) == 1
+
+
+def test_that_line_comes_again_after_a_start_without_its_permit(m, capsys):
+    """With the service up at that time."""
+    line = f"card 0: its start never ran: {NEED} is failed"
+    never_ran(m, "failed")
+    assert logged(capsys).count(line) == 1
+    m.unit(NEED)["ActiveState"] = "active"
+    real = m.start
+    m.start = lambda minor: (m.p.run / f"permit/{minor}").unlink()
+    next_try(m)
+    assert "card 0: `mine fake` ended with 77" in logged(capsys)
+    m.unit(NEED)["ActiveState"] = "failed"
+    m.start = real
+    next_try(m)
+    assert logged(capsys).count(line) == 1
+
+
+def test_a_failed_show_keeps_what_was_learned(m):
+    m.bound = {0: NEED}
+    m.begin()
+    m.tick()
+    m.failing = {"show"}
+    assert m.controller._show() == {}  # and nothing of the tick before
+    m.tick(3)
+    m.failing = set()
+    m.tick()
+    assert [NEED in argv for argv in shows(m)] == [False] + [True] * 6
+
+
+def test_a_show_that_prints_no_miner_unit_leaves_nothing_learned_for_its_card(m):
+    m.bound = {0: NEED}
+    m.begin()
+    m.tick()
+    m.unshown = {miner_unit(0)}
+    m.tick(2)
+    assert [NEED in argv for argv in shows(m)] == [False, True, True, False]
 
 
 # Controller: power supplies

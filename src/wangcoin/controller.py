@@ -64,6 +64,12 @@ TEST_PROFILE = "fake"  # earns nothing: the market job must not expect a payout 
 NOT_STARTED = 256  # no exit status: the service never ran
 # LogNamespace= makes the miners need these two.
 JOURNAL = [f"systemd-journald{kind}@{'wangcoin'}.socket" for kind in ("", "-varlink")]
+# A drop-in of the host can bind the miners to a service of the host. systemd shows in
+# these properties what a unit requires. A name from there becomes an argument of
+# systemctl: so only a service that is not one of ours, in the characters of a unit
+# name, and not beginning like an option.
+REQUIRES = ("Requires", "Requisite", "BindsTo")
+HOST_SERVICE = re.compile(r"(?!-|wangcoin)[A-Za-z0-9:_.\\@-]+\.service")
 EVICTED = -9  # miners are stopped with SIGKILL; `launch` gives the other three
 REFUSED = {EVICTED, 75, 76, 77}
 BROKEN = {
@@ -343,6 +349,7 @@ class Run:
     test: int | None  # the id, if live.py asked for it
     driver: str
     before: str  # the unit's invocation id before the start
+    seen: bool = False  # its miner, in the unit's cgroup, in a tick since the start
 
 
 def log(text: str) -> None:
@@ -432,6 +439,8 @@ class Controller:
         self._find_cards()
         self.runs: dict[int, Run] = {}
         self.queued: dict[int, bool] = {}  # whether systemd took the last start
+        # Card -> the services of the host that its miner's unit requires.
+        self.required: dict[int, set[str]] = {}
         self.wipe: dict[int, str] = {}  # the driver with which data was left behind
         self.restarts: dict[int, int] = {}
         self.used: dict[str, str | None] = {}  # UUID -> why, from only_sampled()
@@ -642,19 +651,31 @@ class Controller:
         return self._command("systemctl", verb, *options, *map(miner_unit, minors))
 
     def _show(self) -> dict[str, dict]:
-        """The state of every miner and what it needs, by name; {} if it failed."""
+        """The state of every miner and what it needs, by name; {} if it failed. The
+        services of the host that systemd then names as required are asked about, too,
+        from the next tick on."""
         names = []
         for n in self.cards:
             names += [miner_unit(n), self._net_unit(n), f"wangcoin-fwd-*@{n}.socket"]
         if not names:
             return {}
         names += JOURNAL
+        names += sorted(set().union(*self.required.values()))  # from the tick before
         keys = "Id,ActiveState,Job,InvocationID,ExecMainCode,ExecMainStatus,Result"
+        keys = ",".join([keys, *REQUIRES])
         done = self._command("systemctl", "show", "-p", keys, *names)
         units = {}
         for block in done.stdout.strip().split("\n\n") if done else []:
             unit = dict(line.partition("=")[::2] for line in block.splitlines())
             units[unit["Id"]] = unit
+        if done:  # a show that failed keeps what was learned
+            self.required = {}
+        for n in self.cards:
+            if unit := units.get(miner_unit(n)):
+                words = " ".join(unit.get(key, "") for key in REQUIRES).split()
+                # A name with a backslash is shown in quotes, its backslashes doubled.
+                words = [word.strip('"').replace("\\\\", "\\") for word in words]
+                self.required[n] = {w for w in words if HOST_SERVICE.fullmatch(w)}
         return units
 
     @staticmethod
@@ -669,6 +690,16 @@ class Controller:
     def _exit_code(self, minor: int, units: dict, inside: bool | None) -> int | None:
         """How the miner started last has ended; None if it has not, or who knows."""
         unit = units.get(miner_unit(minor))
+        if self.cards[minor].running:
+            run = self.runs[minor]
+            # In a new invocation the unit is active, or its main process has ended.
+            new = unit and unit["InvocationID"] not in ("", run.before)
+            shown = new and (
+                unit["ActiveState"] == "active" or int(unit["ExecMainCode"])
+            )
+            if inside or shown:
+                # Kept here: systemd forgets a unit that ended with 0.
+                self.runs[minor] = replace(run, seen=True)
         if not self.cards[minor].running or inside is not False:
             return None
         if unit is None or not _settled(unit):
@@ -677,6 +708,21 @@ class Controller:
         status = int(unit["ExecMainStatus"])
         invocation, before = unit["InvocationID"], self.runs[minor].before
         ran = code and invocation not in ("", before)
+        # A service of the host that does not come up is `activating` between systemd's
+        # tries, and `failed` only after the last one: all but `active` counts. It has
+        # kept out only a start whose miner was never seen: one that was seen has run.
+        # (A miner that ended with 0 within a tick, before it was seen, while that
+        # service went down, cannot be told from a start that never ran. Both count as
+        # a failure that came at once; only the reason that is given differs.)
+        blank = {"ActiveState": "not shown"}
+        down = [
+            f"{name} is {state}"
+            for name in sorted(self.required.get(minor, ()))
+            if (state := units.get(name, blank)["ActiveState"]) != "active"
+        ]
+        kept_out = down and not ran and not self.runs[minor].seen
+        if not kept_out:  # then what keeps a later start from running is said again
+            self.said.pop(f"required {minor}", None)
         # The sandbox shows the permit: without it systemd cannot set it up, and says 226.
         if not ran or (code, status) == (1, 226):
             if not (self.permits / str(minor)).exists():
@@ -686,16 +732,22 @@ class Controller:
                 return status
             return 128 + status if unit["Result"] == "oom-kill" else -status
         # systemd forgets a unit that ended with 0, and one that never ran. If that is
-        # because something it needs failed, that is still there as `failed`.
-        needs = (self._net_unit(minor), f"@{minor}.socket", *JOURNAL)
+        # because something it needs failed, that is still there as `failed`. Not by the
+        # end of a name alone: the name of a service of the host may end like these.
+        needs = (self._net_unit(minor), *JOURNAL)
         failed = any(
             unit["ActiveState"] == "failed"
             for name, unit in units.items()
-            if name.endswith(needs)
+            if name in needs
+            or (name.startswith("wangcoin-fwd-") and name.endswith(f"@{minor}.socket"))
         )
-        return (
-            0 if self.queued[minor] and not invocation and not failed else NOT_STARTED
-        )
+        if kept_out:
+            text = f"card {minor}: its start never ran: {', '.join(down)}"
+            self._say(f"required {minor}", text)
+            return NOT_STARTED
+        # A miner that was seen has been started, whatever the start command said.
+        took = self.queued[minor] or self.runs[minor].seen
+        return 0 if took and not invocation and not failed else NOT_STARTED
 
     def _stop(self, minors: set[int], now: float) -> None:
         if not minors:

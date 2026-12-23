@@ -1372,13 +1372,20 @@ rm | touch | test) [ -z "$NO_FILES" ] && "$@" ;;
 systemctl) sh -c "$SYSTEMCTL" ;;
 esac
 """
+SLEEP = """\
+#!/bin/sh
+echo "$*" >>"$SLEPT"
+sh -c "$SLEEP"
+"""
 
 
 class Switch:
-    """Runs a copy of one of the two with its paths below `root` and a fake sudo."""
+    """Runs a copy of one of the two with its paths below `root`, a fake sudo and a sleep
+    that takes no time."""
 
     def __init__(self, root: Path):
         self.root, self.log = root / "root", root / "log"
+        self.slept = root / "slept"
         self.enabled = self.root / "var/lib/wangcoin/enabled"
         self.cgroup = self.root / "sys/fs/cgroup"
         self.enabled.parent.mkdir(parents=True)
@@ -1388,8 +1395,15 @@ class Switch:
         self.rule = self.root / "etc/polkit-1/rules.d/49-wangcoin.rules"
         self.rule.parent.mkdir(parents=True)
         self.rule.touch()
-        (root / "sudo").write_text(SUDO)
-        (root / "sudo").chmod(0o755)
+        for name, text in (("sudo", SUDO), ("sleep", SLEEP)):
+            (root / name).write_text(text)
+            (root / name).chmod(0o755)
+
+    def waited(self) -> float:
+        """The seconds it has slept for."""
+        if not self.slept.exists():
+            return 0
+        return sum(float(line) for line in self.slept.read_text().splitlines())
 
     def miners(self, events: str | None) -> Path:
         folder = self.cgroup / "wangcoin.slice"
@@ -1398,12 +1412,15 @@ class Switch:
             (folder / "cgroup.events").write_text(f"{events}\nfrozen 0\n")
         return folder
 
-    def run(self, name: str, systemctl=":", no_files="") -> tuple[int, str, list[str]]:
+    def run(
+        self, name: str, systemctl=":", no_files="", sleep=":"
+    ) -> tuple[int, str, list[str]]:
         text = (SRC / "bin" / name).read_text()
         for path in ("/var/lib/", "/sys/fs/", "/opt", "/etc/polkit-1/"):
             text = text.replace(path, f"{self.root}{path}")
         (self.root / name).write_text(text)
         own = {"LOG": str(self.log), "SYSTEMCTL": systemctl, "NO_FILES": no_files}
+        own |= {"SLEPT": str(self.slept), "SLEEP": sleep}
         path = f"{self.log.parent}:/usr/bin:/bin"
         done = subprocess.run(
             ["/bin/sh", self.root / name],
@@ -1411,6 +1428,7 @@ class Switch:
             text=True,
             env=own | {"PATH": path},
             cwd=self.root,
+            timeout=30,
         )
         log = self.log.read_text() if self.log.exists() else ""
         log = log.replace(str(self.root), "").splitlines()
@@ -1437,7 +1455,7 @@ def test_stop(switch, events):
     status, text, log = switch.run("wangcoin-stop")
     assert (status, log) == (0, STOPS)
     assert text == "mining is switched off, and every miner has ended\n"
-    assert not switch.enabled.exists()
+    assert not switch.enabled.exists() and switch.waited() == 0
 
 
 def test_stop_looks_after_systemctl_has_ended(switch):
@@ -1446,13 +1464,24 @@ def test_stop_looks_after_systemctl_has_ended(switch):
     assert (status, text) == (0, "mining is switched off, and every miner has ended\n")
 
 
+@pytest.mark.parametrize("gone", [True, False])
+def test_stop_waits_for_a_miner_that_is_ending(switch, gone):
+    """systemd calls a killed miner stopped seconds before the driver has let it go."""
+    folder = switch.miners("populated 1")
+    last = f"rm -r {folder}" if gone else f"echo populated 0 >{folder}/cgroup.events"
+    third = f'[ "$(wc -l <"$SLEPT")" -lt 3 ] || {last}'
+    status, text, log = switch.run("wangcoin-stop", sleep=third)
+    assert (status, log) == (0, STOPS)
+    assert text == "mining is switched off, and every miner has ended\n"
+    assert len(switch.slept.read_text().splitlines()) == 3
+
+
 @pytest.mark.parametrize("events", ["populated 1", "", None])
 def test_stop_with_a_miner_left(switch, events):
-    """systemd can call a unit stopped that still has a process. None: the cgroup is
-    there, but tells nothing."""
+    """A miner that does not end. None: the cgroup is there, but tells nothing."""
     switch.miners(events)
     status, text, log = switch.run("wangcoin-stop")
-    assert (status, log) == (1, STOPS)
+    assert (status, log) == (1, STOPS) and switch.waited() == 10
     assert text == (
         "mining is switched off, but a miner has not ended, or nobody can tell: "
         "systemctl status wangcoin.slice\n"

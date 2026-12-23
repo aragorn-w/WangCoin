@@ -10,12 +10,21 @@ if [ -e /var/lib/wangcoin/enabled ]; then
     exit 1
 fi
 miners=/sys/fs/cgroup/wangcoin.slice
-if ! grep -qsx "populated 0" "$miners/cgroup.events" &&
-    { [ -e "$miners" ] || [ ! -r /sys/fs/cgroup/cgroup.controllers ]; }; then
-    echo "mining is switched off, but a miner has not ended, or nobody can tell:" \
-        "systemctl status wangcoin.slice" >&2
-    exit 1
-fi
+ended() {
+    grep -qsx "populated 0" "$miners/cgroup.events" ||
+        { [ ! -e "$miners" ] && [ -r /sys/fs/cgroup/cgroup.controllers ]; }
+}
+# The driver can take seconds to let go of a killed miner that systemd calls stopped.
+looks=0
+until ended; do
+    looks=$((looks + 1))
+    if [ "$looks" -gt 20 ]; then
+        echo "mining is switched off, but a miner has not ended, or nobody can tell:" \
+            "systemctl status wangcoin.slice" >&2
+        exit 1
+    fi
+    sleep 0.5
+done
 if [ "$stopped" != 0 ]; then
     echo "mining is switched off and no miner runs, but systemctl could not stop" \
         "everything" >&2

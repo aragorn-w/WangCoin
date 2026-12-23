@@ -2,7 +2,7 @@
 """Compares miners by what the pool credits them for, while they earn.
 
 usage: bench.py plan PROFILE... [--hours 6] [--rounds 2] [--cards 0,1]
-       bench.py trial PROFILE --card N [--minutes 10]
+       bench.py trial PROFILE --card N [--card M ...] [--minutes 10] [--apart 7]
        bench.py report [PROFILE...] [--days 7]
        bench.py accept PROFILE [--days 7]
        bench.py clear
@@ -16,6 +16,8 @@ plan    All cards run the first profile for some hours, then the next one, and i
         changes slowly, such as the temperature of the room, does the same to all.
         Before the first payout the market job pauses mining; the plan runs on meanwhile.
 trial   One card, some minutes, for somebody who watches. The other cards stand still.
+        With several cards they begin one after the other, `apart` minutes apart, so that
+        each one's share of the power shows; the minutes count from the last one's start.
 report  What the pool credited per second of mining, compared with the first profile.
         What the miner itself says is the middle one of the rates in its journal, hour by
         hour, so look there if it seems odd. Of a trial, which has no whole hour, it can show the
@@ -155,15 +157,29 @@ def plan(root: Path, names, cards, hours: int, rounds: int, now: float) -> list[
     return blocks
 
 
-def trial(root: Path, name: str, card: int, minutes: int, now: float) -> list[dict]:
+def trial(
+    root: Path, name: str, cards: list[int], minutes: int, now: float, apart: int = 7
+) -> list[dict]:
+    """One block for each card that joins: the market job takes the one of the moment."""
     installed(root, name)
-    end = now + 60 * minutes
-    if end < now + MARK_S:
+    if len(set(cards)) < len(cards):
+        raise Refused("a card is named twice")
+    if 60 * minutes < MARK_S:
         raise Refused(
             f"a trial takes at least {MARK_S // 60} minutes: the market job looks only "
             "every 5 minutes"
         )
-    blocks = [{"profile": name, "cards": [card], "from": now, "to": end}]
+    if len(cards) > 1 and 60 * apart < MARK_S:
+        raise Refused(
+            f"cards join at least {MARK_S // 60} minutes apart: the market job looks "
+            "only every 5 minutes"
+        )
+    starts = [now + 60 * apart * count for count in range(len(cards))]
+    ends = [*starts[1:], starts[-1] + 60 * minutes]
+    blocks = [
+        {"profile": name, "cards": cards[: count + 1], "from": begin, "to": end}
+        for count, (begin, end) in enumerate(zip(starts, ends, strict=True))
+    ]
     write_plan(root, blocks, now)
     return blocks
 
@@ -456,8 +472,9 @@ def main(argv: list[str], root: Path = Path("/")) -> None:
     one.add_argument("--cards", type=lambda text: [int(n) for n in text.split(",")])
     one = commands.add_parser("trial")
     one.add_argument("profile", metavar="PROFILE")
-    one.add_argument("--card", type=int, required=True)
+    one.add_argument("--card", type=int, required=True, action="append")
     one.add_argument("--minutes", type=int, default=10)
+    one.add_argument("--apart", type=int, default=7, metavar="MINUTES")
     one = commands.add_parser("report")
     one.add_argument("profiles", nargs="*", metavar="PROFILE")
     one.add_argument("--days", type=float, default=7)
@@ -483,7 +500,7 @@ def main(argv: list[str], root: Path = Path("/")) -> None:
         if args.command == "plan":
             blocks = plan(root, args.profiles, args.cards, args.hours, args.rounds, now)
         else:
-            blocks = trial(root, args.profile, args.card, args.minutes, now)
+            blocks = trial(root, args.profile, args.card, args.minutes, now, args.apart)
         for block in blocks:
             cards = ", ".join(map(str, block["cards"]))
             begin, end = clock(block["from"]), clock(block["to"])

@@ -110,7 +110,7 @@ def test_the_market_job_follows_a_plan(abc):
 
 def test_a_trial_is_one_card_for_some_minutes(abc):
     abc.world.now = NOON + 100
-    blocks = bench.trial(abc.root, "pearl-b", 2, 10, abc.world.now)
+    blocks = bench.trial(abc.root, "pearl-b", [2], 10, abc.world.now)
     begin = NOON + 100
     assert blocks == [
         {"profile": "pearl-b", "cards": [2], "from": begin, "to": begin + 600}
@@ -120,6 +120,61 @@ def test_a_trial_is_one_card_for_some_minutes(abc):
     assert abc.world.decision["cards"] == [2]
     abc.pass_minutes(5)
     assert abc.world.decision["profile"] is None
+
+
+def test_a_trial_in_which_cards_join_one_after_the_other(abc):
+    """So that each one's share of the power shows. The minutes count from the last."""
+    begin = abc.world.now = NOON + 100
+    blocks = bench.trial(abc.root, "pearl-b", [2, 0, 3], 30, begin, apart=7)
+    assert [(b["cards"], b["from"] - begin, b["to"] - begin) for b in blocks] == [
+        ([2], 0, 420),
+        ([2, 0], 420, 840),
+        ([2, 0, 3], 840, 840 + 1800),
+    ]
+    seen, runs = [], set()
+    for _ in range(9):  # a look every five minutes, as the market job does
+        abc.pass_minutes(5)
+        seen.append(abc.world.decision["cards"])
+        if seen[-1]:
+            runs.add(abc.world.memory["running"]["since"])
+    assert seen[:3] == [[2], [2, 0], [2, 0, 3]] and seen[7] == [2, 0, 3]
+    assert abc.world.decision["profile"] is None
+    assert len(runs) == 1  # one run for the market job, whoever joins
+
+
+def test_how_far_apart_does_not_matter_for_one_card(abc):
+    blocks = bench.trial(abc.root, "pearl-b", [2], 7, NOON, apart=0)
+    assert blocks == [
+        {"profile": "pearl-b", "cards": [2], "from": NOON, "to": NOON + 420}
+    ]
+
+
+def test_report_of_a_trial_with_several_cards(tmp_path):
+    """One run for the report, too."""
+    host = Bench(tmp_path, A, normal=False)
+    host.pass_minutes(5)
+    bench.trial(host.root, "pearl-a", [1, 2, 3], 10, host.world.now + 100)
+    host.pass_minutes(60)
+    text = host.report("pearl-a")
+    assert "accepted 44 shares, rejected 0," in text
+    assert text.endswith("credited work to w1, w2, w3\n")
+
+
+def test_clear_in_the_middle_of_a_trial_with_several_cards(abc):
+    begin = NOON + 100
+    first, second, _ = bench.trial(abc.root, "pearl-b", [2, 0, 3], 30, begin)
+    bench.clear(abc.root, begin + 500)
+    assert abc.json("bench.json") == [first, second | {"to": begin + 500}]
+
+
+@pytest.mark.parametrize(
+    "cards, minutes, apart",
+    [([1, 1], 10, 7), ([0, 1], 10, 6), ([0, 1], 6, 7), ([0], 6, 7), ([0, 1], 10, 0)],
+)
+def test_a_trial_that_makes_no_sense(abc, cards, minutes, apart):
+    with pytest.raises(bench.Refused):
+        bench.trial(abc.root, "pearl-a", cards, minutes, NOON, apart)
+    assert not (abc.state / "bench.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -133,10 +188,21 @@ def test_a_trial_is_one_card_for_some_minutes(abc):
         (lambda x: x.plan(["pearl-a"], cards=[0, 7]), "no card 7"),
         (lambda x: x.plan(["pearl-a"], hours=1), "first hour"),
         (lambda x: x.plan(["pearl-a"], rounds=0), "one round"),
-        (lambda x: bench.trial(x.root, "pearl-a", 7, 10, NOON), "no card 7"),
-        (lambda x: bench.trial(x.root, "pearl-a", 0, 0, NOON), "7 minutes"),
-        (lambda x: bench.trial(x.root, "pearl-a", 0, 6, NOON), "7 minutes"),
-        (lambda x: bench.trial(x.root / "no", "pearl-a", 0, 10, NOON), "no profile"),
+        (lambda x: bench.trial(x.root, "pearl-a", [7], 10, NOON), "no card 7"),
+        (lambda x: bench.trial(x.root, "pearl-a", [0, 7], 10, NOON), "no card 7"),
+        (
+            lambda x: bench.trial(x.root, "pearl-a", [0], 0, NOON),
+            "7 minutes: the market job",
+        ),
+        (
+            lambda x: bench.trial(x.root, "pearl-a", [0], 6, NOON),
+            "7 minutes: the market job",
+        ),
+        (
+            lambda x: bench.trial(x.root, "pearl-a", [0, 1], 10, NOON, 6),
+            "7 minutes apart",
+        ),
+        (lambda x: bench.trial(x.root / "no", "pearl-a", [0], 10, NOON), "no profile"),
     ],
 )
 def test_what_is_refused_writes_nothing(tmp_path, refused, why):
@@ -153,19 +219,19 @@ def test_what_is_refused_writes_nothing(tmp_path, refused, why):
 def test_a_plan_that_runs_is_not_replaced(abc):
     blocks = abc.plan()
     with pytest.raises(bench.Refused, match="clear"):
-        bench.trial(abc.root, "pearl-a", 0, 10, NOON + 1)
+        bench.trial(abc.root, "pearl-a", [0], 10, NOON + 1)
     assert abc.json("bench.json") == blocks
 
 
 def test_the_market_job_has_to_see_the_end_of_a_trial(abc):
     """Two trials of one profile without a time between them are one run for it."""
     abc.pass_minutes(5)
-    bench.trial(abc.root, "pearl-a", 0, 10, abc.world.now + 60)
+    bench.trial(abc.root, "pearl-a", [0], 10, abc.world.now + 60)
     abc.pass_minutes(10)
     with pytest.raises(bench.Refused, match="five minutes"):  # however late it is
-        bench.trial(abc.root, "pearl-a", 1, 10, abc.world.now + 5000)
+        bench.trial(abc.root, "pearl-a", [1], 10, abc.world.now + 5000)
     abc.pass_minutes(5)
-    bench.trial(abc.root, "pearl-a", 1, 10, abc.world.now)
+    bench.trial(abc.root, "pearl-a", [1], 10, abc.world.now)
 
 
 def test_clear_ends_a_plan(abc):
@@ -174,11 +240,11 @@ def test_clear_ends_a_plan(abc):
     bench.clear(abc.root, now)
     assert abc.json("bench.json") == [first, second | {"to": now}]
     with pytest.raises(bench.Refused, match="five minutes"):
-        bench.trial(abc.root, "pearl-a", 0, 10, now + 1)
+        bench.trial(abc.root, "pearl-a", [0], 10, now + 1)
     bench.clear(abc.root, now + 5)
     abc.world.now = now
     abc.pass_minutes(5)
-    bench.trial(abc.root, "pearl-a", 0, 10, abc.world.now)
+    bench.trial(abc.root, "pearl-a", [0], 10, abc.world.now)
 
 
 def test_clear_before_a_plan_has_begun(abc):
@@ -487,7 +553,7 @@ def test_report_of_a_trial(tmp_path):
     host = Bench(tmp_path, A, B, normal=False)
     host.pass_minutes(5)
     for name, card in (("pearl-a", 1), ("pearl-b", 2)):
-        bench.trial(host.root, name, card, 10, host.world.now + 100)
+        bench.trial(host.root, name, [card], 10, host.world.now + 100)
         host.pass_minutes(10)
         host.world.rejected += 1
         host.pass_minutes(50)
@@ -501,7 +567,7 @@ def test_report_of_a_trial_after_a_plan(tmp_path):
     host = Bench(tmp_path, A, normal=False)
     host.plan(["pearl-a"], hours=3, rounds=1)
     host.pass_minutes(5 * 60)
-    bench.trial(host.root, "pearl-a", 2, 10, host.world.now + 100)
+    bench.trial(host.root, "pearl-a", [2], 10, host.world.now + 100)
     host.pass_minutes(15)
     text = host.report()
     assert "accepted 8 shares, rejected 0, and credited work to w2" in text
@@ -521,7 +587,7 @@ def test_report_of_a_trial_with_old_figures_of_the_pool(tmp_path):
     host = Bench(tmp_path, A, normal=False)
     host.pass_minutes(5)
     for _ in range(2):
-        bench.trial(host.root, "pearl-a", 1, 10, host.world.now + 100)
+        bench.trial(host.root, "pearl-a", [1], 10, host.world.now + 100)
         host.pass_minutes(20)
     samples = host.world.memory["samples"]
     assert "accepted 8 shares" in bench.last_run(A, samples)
@@ -559,7 +625,7 @@ def test_report_of_the_very_first_trial(tmp_path):
     host = Bench(tmp_path, A, normal=False)
     host.world.known = False
     host.pass_minutes(80)
-    bench.trial(host.root, "pearl-a", 1, 10, host.world.now + 100)
+    bench.trial(host.root, "pearl-a", [1], 10, host.world.now + 100)
     host.pass_minutes(10)
     host.world.known = True
     host.pass_minutes(5)
@@ -574,7 +640,7 @@ def test_report_of_a_trial_with_a_sample_an_hour(tmp_path):
     host = Bench(tmp_path, A)
     host.world.rates = {"pearl-a": {"hs": HS}}
     host.pass_minutes(65)
-    bench.trial(host.root, "pearl-a", 1, 10, host.world.now + 100)
+    bench.trial(host.root, "pearl-a", [1], 10, host.world.now + 100)
     host.pass_minutes(30)
     assert "last run alone is not known" in host.report("pearl-a")
     host.pass_minutes(60)
@@ -588,7 +654,7 @@ def test_report_of_a_trial_after_the_pool_forgot_us(tmp_path):
     host.pass_minutes(55)
     host.world.accepted = -4 * 4  # so that it is zero in the next sample
     host.pass_minutes(55)
-    bench.trial(host.root, "pearl-a", 1, 10, host.world.now + 100)
+    bench.trial(host.root, "pearl-a", [1], 10, host.world.now + 100)
     host.pass_minutes(60)
     assert "last run alone is not known" in host.report("pearl-a")
 
@@ -597,7 +663,7 @@ def test_report_of_a_trial_in_which_the_pool_forgot_us(tmp_path):
     host = Bench(tmp_path, A, normal=False)
     host.pass_minutes(5)
     for _ in range(2):  # from the first one on there is a sample in every run
-        bench.trial(host.root, "pearl-a", 1, 10, host.world.now + 100)
+        bench.trial(host.root, "pearl-a", [1], 10, host.world.now + 100)
         host.world.accepted = 1000
         host.pass_minutes(5)
         host.world.accepted = 0
@@ -674,6 +740,14 @@ def test_the_commands(abc, monkeypatch, capsys):
     abc.pass_minutes(10)
     bench.main(["trial", "pearl-a", "--card", "3"], abc.root)
     assert abc.json("bench.json")[0]["cards"] == [3]
+    for more, gap in ([], 420), (["--apart", "8"], 480):
+        bench.main(["clear"], abc.root)
+        abc.pass_minutes(10)
+        words = ["trial", "pearl-a", "--card", "3", "--card", "1", *more]
+        bench.main(words, abc.root)
+        first, second = abc.json("bench.json")[-2:]
+        assert (first["cards"], second["cards"]) == ([3], [3, 1])
+        assert second["from"] - first["from"] == gap
 
 
 def test_nothing_is_written_to_a_host_without_wangcoin(tmp_path):

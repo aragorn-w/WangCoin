@@ -22,7 +22,12 @@
       "--stats-interval", "300"
     ]
   },
-  "endpoints": {"luckypool": "pearl-us-west.luckypool.io:3360"},
+  "endpoints": {
+    "luckypool": "pearl-us-west.luckypool.io:3360",
+    "ozm-fee-hero": "hk.pearl.herominers.com:1200",
+    "ozm-fee-kryptex": "prl.kryptex.network:7048",
+    "ozm-fee-kryptex-tls": "prl.kryptex.network:8048"
+  },
   "address_prefix": "prl",
   "exchange": {
     "asset": "PEARL",

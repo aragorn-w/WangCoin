@@ -70,8 +70,12 @@ OPTIONS = {
 
 # Every host and port a profile's miner is carried to; it reaches nothing else. An
 # endpoint more or less is a way out of its sandbox, so it needs a look here first.
-# KRig has a second one, which the owner agreed to: while it cannot reach its maker's
-# fee server, the card stands idle for longer than the fee would have taken.
+# Two miners have more, which the owner agreed to. KRig: while it cannot reach its maker's
+# fee server, the card stands idle for longer than the fee would have taken. OneZeroMiner
+# begins to mine only once it is connected to one of its maker's fee pools. It looks for
+# 16 names in turn, seen on the host on 2026-12-23; these two are public Pearl pools among
+# them, with all the ports for Pearl that they name. After a watched run only what it
+# uses is to stay.
 ENDPOINTS = {
     "fake": {"fake": "one.one.one.one:443"},
     "pearl-lucky-bzminer": {"luckypool": "pearl-us-west.luckypool.io:3360"},
@@ -79,7 +83,12 @@ ENDPOINTS = {
         "luckypool": "pearl-us-west.luckypool.io:3360",
         "prl-devfee": "prl-devfee.kryptex.network:8048",
     },
-    "pearl-lucky-onezerominer": {"luckypool": "pearl-us-west.luckypool.io:3360"},
+    "pearl-lucky-onezerominer": {
+        "luckypool": "pearl-us-west.luckypool.io:3360",
+        "ozm-fee-hero": "hk.pearl.herominers.com:1200",
+        "ozm-fee-kryptex": "prl.kryptex.network:7048",
+        "ozm-fee-kryptex-tls": "prl.kryptex.network:8048",
+    },
 }
 
 

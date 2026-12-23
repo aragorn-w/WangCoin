@@ -851,15 +851,16 @@ def test_clear_error(files, capsys):
     assert "lists no card 9" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("letter", ["e", "1"])  # eight digits are no number
 @pytest.mark.parametrize("form", ["{}", "GPU-{}"])
-def test_clear_the_error_of_a_card_by_its_uuid(files, capsys, form):
+def test_clear_the_error_of_a_card_by_its_uuid(files, capsys, form, letter):
     """Also of one that the driver does not list any more."""
-    for name in (CARD[2], uuid("e")):
+    for name in (CARD[2], uuid(letter)):
         (files.state / f"gpu-error/{name}").write_text("Xid 79\n")
-    assert main(files, "--clear-error", form.format("e" * 8)) == 0
+    assert main(files, "--clear-error", form.format(letter * 8)) == 0
     assert "cleared Xid 79" in capsys.readouterr().out
     assert os.listdir(files.state / "gpu-error") == [CARD[2]]
-    assert main(files, "--clear-error", form.format("e" * 8)) == 1
+    assert main(files, "--clear-error", form.format(letter * 8)) == 1
     assert main(files, "--clear-error", form.format(CARD[2][4:12])) == 0
 
 

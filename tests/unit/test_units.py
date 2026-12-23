@@ -182,6 +182,12 @@ def test_the_forwarder_ends_with_its_miner():
         assert ("StopWhenUnneeded", "yes") in settings(unit)
 
 
+def test_a_stop_of_the_miner_unit_ends_its_network():
+    """Also when no miner runs: a start that ends with a failed dependency leaves the
+    network up, and the controller may stop no other unit."""
+    assert words(NET_UNIT, "PartOf") == ["wangcoin-miner@%i.service"]
+
+
 @pytest.mark.parametrize(
     "name",
     ["fwd.service.in", "fwd.socket.in", "wangcoin.service"]

@@ -364,7 +364,8 @@ class Machine:
         self.watchdog = []  # the time of each message to systemd's watchdog
         self.hanging = set()  # "systemctl", "journalctl"
         self.failing = set()  # "show", "stop", "start"
-        self.lingering = set()  # cards whose network unit outlives the miner
+        self.unmet = set()  # cards whose miner does not start: "Dependency failed"
+        self.lingering = set()  # cards whose network outlives its miner and every stop
         self.stuck = set()  # cards whose miner cannot be killed
         self.gpus = {uuid(letter): gpu() for letter in LETTERS.values()}
         self.sampler = {}  # arguments for the next samplers' Child
@@ -466,6 +467,9 @@ class Machine:
         unit = self.miner(minor)
         if not (self.p.state / "enabled").exists():
             return  # the unit's condition
+        if minor in self.unmet:  # the unit stays as it was, and the network up
+            self.network(minor)["ActiveState"] = "active"
+            return
         self.serial += 1
         number = self.serial
         unit |= {"ActiveState": "active", "InvocationID": f"{number:032x}"}
@@ -477,8 +481,11 @@ class Machine:
 
     def stop(self, minor):
         self.calls.append(f"stop {minor}: {(self.permit(minor) or 'no permit')}")
-        if self.pids.get(minor) and minor not in self.stuck:
-            self.ends(minor, "KILL")
+        if self.pids.get(minor):
+            if minor not in self.stuck:
+                self.ends(minor, "KILL")
+        elif minor not in self.lingering:  # PartOf= in the network's unit
+            self.network(minor)["ActiveState"] = "inactive"
 
     def ends(self, minor, status, result=None):
         """The miner's service ends: with a status, or by a signal."""
@@ -802,7 +809,7 @@ def test_a_profile_change_waits_for_the_old_network(m):
     m.tick()
     assert m.calls == [f"stop {n}: no permit" for n in range(4)]
     m.calls.clear()
-    m.tick(10)
+    m.tick(5)  # not yet the 15 s after which the end of that network is asked for
     assert m.calls == [f"start {n}: mine better" for n in (1, 2, 3)]
     assert m.permit(0) is None and m.network(0)["ActiveState"] == "active"
     m.network(0)["ActiveState"] = "deactivating"
@@ -983,6 +990,435 @@ def test_a_miner_that_cannot_be_killed(m):
     m.miner(0)["ActiveState"] = "failed"  # what systemd says does not matter
     m.tick()
     assert m.calls[4:] == ["stop 0: no permit"] and m.controller.cards[0].running
+
+
+# Controller: a network that stays up without a miner
+
+
+def left_up(m):
+    """The start of card 0 ends with a failed dependency: no miner runs, and the network
+    that systemd started for it stays up. The last tick here is the first to see it."""
+    m.decide(cards=[0])
+    m.unmet = {0}
+    m.begin()
+    m.tick()
+    m.jump(597)
+    m.tick()
+    assert m.calls == ["start 0: mine fake"] and m.network(0)["ActiveState"] == "active"
+    m.calls.clear()
+    m.tick()
+    assert not m.controller.cards[0].running
+
+
+def test_a_network_without_a_miner_is_ended_after_15_seconds(m):
+    left_up(m)
+    m.tick(4)
+    assert m.calls == [] and m.network(0)["ActiveState"] == "active"
+    m.tick()
+    assert m.calls == ["stop 0: no permit"]  # the miner's unit: PartOf= does the rest
+    assert m.network(0)["ActiveState"] == "inactive"
+
+
+def test_the_card_is_tried_again_once_that_network_has_ended(m):
+    left_up(m)
+    m.tick(5)
+    m.unmet = set()
+    m.jump(579)
+    m.tick()
+    assert m.calls == ["stop 0: no permit"]  # ten unused minutes, as after any failure
+    m.tick()
+    assert m.calls[1:] == ["start 0: mine fake"] and m.pids[0]
+
+
+def test_a_network_that_ends_within_15_seconds_is_not_asked_for(m):
+    m.until_mining()
+    m.lingering = {0}
+    m.ends(0, 1)
+    m.tick(5)  # seen without its miner for 12 s
+    m.network(0)["ActiveState"] = "inactive"
+    m.tick(10)
+    assert m.calls == []
+
+
+def test_the_ask_is_repeated_every_15_seconds_while_the_network_stays(m):
+    m.lingering = {0}
+    left_up(m)
+    asked = []
+    for seconds in range(3, 63, 3):
+        m.tick()
+        if m.calls:
+            assert m.calls == ["stop 0: no permit"]
+            asked.append(seconds)
+            m.calls.clear()
+    assert asked == [15, 30, 45, 60]
+
+
+def test_a_network_that_does_not_end_is_told_after_five_minutes(m):
+    m.lingering = {0}
+    left_up(m)
+    m.tick(99)  # 297 s
+    assert m.sent == [] and m.controller.queue == []
+    m.tick()
+    assert [entry["key"] for entry in m.controller.queue] == [f"net-{CARD_0}"]
+    m.tick()
+    ((_, text),) = m.sent
+    assert "card 0 is not mined on" in text
+    assert f"`systemctl stop {m.controller._net_unit(0)}`" in text
+    m.tick(200)
+    assert len(m.sent) == 1
+
+
+def test_each_network_that_does_not_end_is_told_at_its_own_time(m):
+    """And asked to end at its own times, not when the ask for another one is due."""
+    m.lingering = {0, 1}
+    m.until_mining()
+    m.ends(0, 1)
+    m.tick(2)
+    m.ends(1, 1)  # six seconds after the other
+    # In seconds since the first of them was seen without its miner.
+    asked, raised = {}, {}  # stop -> when it was sent; key -> when it was raised
+    for seconds in range(6, 312, 3):
+        m.calls.clear()
+        m.tick()
+        for call in m.calls:
+            asked.setdefault(call, []).append(seconds)
+        for entry in m.controller.queue:
+            raised.setdefault(entry["key"], seconds)
+    assert asked == {
+        "stop 0: no permit": [*range(15, 312, 15)],
+        "stop 1: no permit": [*range(21, 312, 15)],  # 15 s after its own beginning
+    }
+    assert raised == {f"net-{CARD_0}": 300, f"net-{CARD_1}": 306}
+    assert [text[:6] for _, text in m.sent] == ["card 0", "card 1"]
+
+
+def test_networks_that_are_due_in_the_same_tick_are_all_asked_to_end(m):
+    m.lingering = {0, 1}
+    m.until_mining()
+    m.ends(0, 1)
+    m.ends(1, 1)
+    asked = {}  # stop -> the seconds, since both were seen without a miner, of each ask
+    for seconds in range(0, 48, 3):
+        m.calls.clear()
+        m.tick()
+        for call in m.calls:
+            asked.setdefault(call, []).append(seconds)
+    assert asked == {
+        "stop 0: no permit": [15, 30, 45],
+        "stop 1: no permit": [15, 30, 45],
+    }
+
+
+def test_the_five_minutes_begin_anew_when_a_network_is_left_up_again(m):
+    m.lingering = {0}
+    left_up(m)
+    m.tick(80)  # 240 s
+    m.network(0)["ActiveState"] = "inactive"
+    m.tick()
+    m.network(0)["ActiveState"] = "active"
+    m.tick(100)  # 297 s since it was seen again
+    assert m.sent == [] and m.controller.queue == []
+    m.tick()
+    assert [entry["key"] for entry in m.controller.queue] == [f"net-{CARD_0}"]
+
+
+def test_a_network_that_stays_for_more_than_a_day_is_told_once(m):
+    """And once more when it is left up another time."""
+    m.lingering = {0}
+    left_up(m)
+    for _ in range(30):  # hours
+        m.jump(3600)
+        m.tick(2)
+    assert sum("does not end" in text for _, text in m.sent) == 1
+    m.network(0)["ActiveState"] = "inactive"
+    m.tick()
+    m.network(0)["ActiveState"] = "active"
+    m.tick(102)  # 300 s, and one tick more for the alert command
+    assert sum("does not end" in text for _, text in m.sent) == 2
+
+
+def test_a_second_time_within_a_day_is_told_when_the_day_is_over(m):
+    """The same key is sent once a day; what is held back then is not lost."""
+    told = lambda: sum("does not end" in text for _, text in m.sent)  # noqa: E731
+    m.lingering = {0}
+    left_up(m)
+    m.tick(102)
+    assert told() == 1
+    m.network(0)["ActiveState"] = "inactive"
+    m.tick()
+    m.network(0)["ActiveState"] = "active"
+    m.tick(102)
+    assert told() == 1
+    for _ in range(25):  # hours
+        m.jump(3600)
+        m.tick(2)
+    assert told() == 2
+    for _ in range(30):
+        m.jump(3600)
+        m.tick(2)
+    assert told() == 2
+
+
+def test_an_alert_that_still_waits_does_not_count_for_a_second_time(m, utc):
+    """It is that of the first time, held back by the quiet hours. The second time gets
+    its own when the key may be sent again, once."""
+    told = lambda: sum("does not end" in text for _, text in m.sent)  # noqa: E731
+    m.settings["quiet"] = ["21:00", "07:00"]
+    at(m, "22:00")
+    m.lingering = {0}
+    left_up(m)
+    m.tick(100)
+    m.network(0)["ActiveState"] = "inactive"
+    m.tick()
+    m.network(0)["ActiveState"] = "active"
+    m.tick(101)  # 300 s since it was seen again
+    assert m.sent == []
+    assert [entry["key"] for entry in m.controller.queue] == [f"net-{CARD_0}"]
+    at(m, "07:00")
+    m.tick(2)
+    assert told() == 1  # that of the first time
+    for _ in range(25):  # hours
+        m.jump(3600)
+        m.tick(2)
+    assert told() == 2
+    for _ in range(30):
+        m.jump(3600)
+        m.tick(2)
+    assert told() == 2
+
+
+def test_the_status_says_that_a_network_that_stays_up_is_ending(m):
+    m.lingering = {0}
+    left_up(m)
+    m.jump(597)
+    m.tick()  # its ten unused minutes are over: only that network keeps its miner out
+    assert m.calls == ["stop 0: no permit"] and m.status(0)["doing"] == "waiting"
+    assert m.status(0)["why"] == "the network of its last run is ending"
+
+
+def test_no_ask_while_the_miner_runs(m):
+    m.until_mining()
+    m.tick(10)
+    assert m.calls == []
+
+
+def test_no_ask_while_processes_are_in_the_miners_cgroup(m):
+    """They are stopped in every tick, as a miner that nobody started."""
+    left_up(m)
+    m.stuck = {0}
+    m.populate(0, 4711)
+    m.commands.clear()
+    m.tick(10)
+    verbs = [argv[1] for argv in m.commands if argv[0] == "systemctl"]
+    assert verbs == ["show", "stop"] * 10
+
+
+@pytest.mark.parametrize("busy", ["miner", "network", "cgroup", "state"])
+def test_no_ask_while_a_job_is_queued_or_the_cgroup_cannot_be_read(m, busy):
+    """Nor while the miner unit is not at rest, whatever its cgroup shows."""
+    left_up(m)
+    events = m.host.cgroup(f"/wangcoin.slice/{miner_unit(0)}", False) / "cgroup.events"
+    if busy == "cgroup":
+        events.chmod(0)
+    elif busy == "state":
+        m.miner(0)["ActiveState"] = "deactivating"
+    else:
+        {"miner": m.miner, "network": m.network}[busy](0)["Job"] = "4711"
+    m.tick(10)
+    assert m.calls == []
+    events.chmod(0o600)
+    m.miner(0)["Job"] = m.network(0)["Job"] = ""
+    m.miner(0)["ActiveState"] = "inactive"
+    m.tick(5)
+    assert m.calls == []  # the 15 s begin anew
+    m.tick()
+    assert m.calls == ["stop 0: no permit"]
+
+
+def test_no_ask_while_systemd_does_not_show_the_miner_unit(m):
+    left_up(m)
+    real = m.run
+
+    def unshown(argv, **more):  # what `show` prints, without the block of that unit
+        done = real(argv, **more)
+        if argv[1] == "show":
+            blocks = done.stdout.strip().split("\n\n")
+            rest = [b for b in blocks if not b.startswith(f"Id={miner_unit(0)}\n")]
+            done.stdout = "\n\n".join(rest) + "\n"
+        return done
+
+    m.run = unshown
+    m.tick(10)
+    assert m.calls == [] and m.network(0)["ActiveState"] == "active"
+    m.run = real
+    m.tick(5)
+    assert m.calls == []  # the 15 s begin anew
+    m.tick()
+    assert m.calls == ["stop 0: no permit"]
+
+
+def test_no_ask_in_a_tick_that_orders_a_start(m, monkeypatch):
+    """step() orders none while the network is up. If it did, the ask would stop the
+    miner that has just been started."""
+    real = controller.step
+
+    def blind(card, seen, *more):  # does not look at the network
+        return real(card, dataclasses.replace(seen, net_active=False), *more)
+
+    monkeypatch.setattr(controller, "step", blind)
+    m.lingering = {0}
+    m.until_mining()
+    m.ends(0, 1)
+    m.tick(200)  # the ten unused minutes after it are over in the next tick
+    assert m.calls == ["stop 0: no permit"] * 39  # the last one 15 s before that
+    m.calls.clear()
+    m.tick()
+    assert m.calls == ["start 0: mine fake"]
+
+
+def test_the_ask_is_the_last_command_of_a_tick(m):
+    """After the stops, the starts and the kernel log: a slow ask holds none of them up."""
+    m.lingering = {0}
+    m.until_mining()
+    m.tick(14)  # in 18 s the kernel log is read again
+    m.ends(0, 1)
+    m.tick(4)  # its network was seen without it for 9 s
+    (m.p.run / "permit/2").write_text("mine other\n")  # its miner is started anew
+    m.tick()
+    assert m.calls == ["stop 2: no permit"]
+    m.host.hold(1, "sticky", "wolf")
+    m.commands.clear()
+    m.tick()  # the ask is due, and so are a stop, that start and the kernel log
+    assert m.calls[1:] == [
+        "stop 1: no permit",
+        "start 2: mine fake",
+        "stop 0: no permit",
+    ]
+    assert [" ".join(argv[:2]) for argv in m.commands] == [
+        "systemctl show",
+        "systemctl stop",
+        "systemctl start",
+        "journalctl -k",
+        "systemctl stop",
+    ]
+
+
+def test_no_ask_late_in_a_tick(m, monkeypatch):
+    left_up(m)
+    m.tick(4)
+    real = controller.live_claims
+    monkeypatch.setattr(controller, "live_claims", lambda *a: m.jump(10) or real(*a))
+    m.tick()
+    assert m.calls == []
+    monkeypatch.setattr(controller, "live_claims", real)
+    m.tick()
+    assert m.calls == ["stop 0: no permit"]
+
+
+def test_the_next_ask_comes_15_seconds_after_the_last_one_went_out(m, monkeypatch):
+    """Not after the beginning of its tick, which can be slow before the ask."""
+    m.lingering = {0}
+    left_up(m)
+    m.tick(4)
+    real = controller.live_claims
+    monkeypatch.setattr(controller, "live_claims", lambda *a: m.jump(5) or real(*a))
+    m.tick()  # the ask goes out 5 s after this tick began
+    monkeypatch.setattr(controller, "live_claims", real)
+    assert len(m.calls) == 1
+    m.tick(4)  # 12 s after the ask, 17 s after the beginning of its tick
+    assert len(m.calls) == 1
+    m.tick()
+    assert len(m.calls) == 2
+
+
+def test_an_ask_that_fails_does_not_end_the_controller(m, capsys):
+    """As a miner that cannot be stopped does after a minute."""
+    left_up(m)
+    m.failing = {"stop"}
+    tried = []
+    for seconds in range(3, 123, 3):
+        m.commands.clear()
+        m.tick()
+        tried += [seconds for argv in m.commands if argv[1] == "stop"]
+    assert tried == [15, 30, 45, 60, 75, 90, 105, 120]  # not in every tick
+    assert m.calls == [] and m.controller.stops_fail_since is None
+    line = "card 0: stop: the network of its last run has not ended"
+    assert capsys.readouterr().err.splitlines().count(line) == 1  # none was taken
+    m.failing = set()
+    m.tick(4)
+    assert m.calls == []  # a refused ask is one too: the next comes 15 s after it
+    m.tick()
+    assert m.calls == ["stop 0: no permit"]
+
+
+def test_an_ask_that_hangs_holds_nothing_up(m):
+    m.lingering = {0}
+    m.until_mining()
+    m.ends(0, 1)
+    m.tick(5)  # its network was seen without it for 12 s
+    real, hung = m.run, []
+
+    def hangs(argv, **more):  # only the ask: card 0 has no miner that could be stopped
+        if argv[1] == "stop" and miner_unit(0) in argv:
+            hung.append(m.now)
+            m.jump(more["timeout"])
+            raise subprocess.TimeoutExpired(argv, more["timeout"])
+        return real(argv, **more)
+
+    m.run = hangs
+    m.jump(3)
+    before = m.now
+    m.watchdog.clear()
+    m.controller.tick()
+    assert hung == [before] and m.now == before + 3  # its time limit, and no more
+    assert m.watchdog == [("WATCHDOG=1", before + 3)]
+    m.host.hold(1, "sticky", "wolf")
+    m.tick()
+    assert m.calls == ["stop 1: no permit"] and not m.pids[1]
+    m.tick(2)
+    m.host.hold(2, "sticky", "wolf")
+    m.tick()  # the ask is due again, and hangs again
+    assert m.calls[1:] == ["stop 2: no permit"] and not m.pids[2]
+    assert hung == [before, before + 15]
+
+
+def test_the_ask_is_not_the_stop_that_a_foreign_miner_waits_for(m):
+    """Whether systemd refuses the ask or takes it."""
+    left_up(m)
+    (m.p.run / "permit/7").write_text("mine other\n")  # a card nobody knows
+    m.failing = {"stop"}
+    m.tick(5)
+    assert m.calls == [] and m.controller.foreign == {7}
+    since = m.controller.stops_fail_since
+    assert since == m.now - 12  # when the first stop of that miner failed
+    m.failing = set()
+    real = m.run
+
+    def refused(argv, **more):  # only the stop of that miner
+        if argv[1] == "stop" and miner_unit(7) in argv:
+            return SimpleNamespace(returncode=1, stdout="", stderr="refused")
+        return real(argv, **more)
+
+    m.run = refused
+    m.tick(5)
+    assert m.calls == ["stop 0: no permit"] and m.controller.foreign == {7}
+    assert m.controller.stops_fail_since == since  # the ask that worked left it alone
+    m.run = real
+    m.tick()
+    assert m.calls[1:] == ["stop 7: no permit"]
+
+
+def test_one_log_line_for_each_time_a_network_is_left_up(m, capsys):
+    m.lingering = {0}
+    left_up(m)
+    capsys.readouterr()
+    m.tick(20)
+    assert len(m.calls) == 4 and capsys.readouterr().err.count("has not ended") == 1
+    m.network(0)["ActiveState"] = "inactive"
+    m.tick()
+    m.network(0)["ActiveState"] = "active"
+    m.tick(6)
+    assert len(m.calls) == 5 and capsys.readouterr().err.count("has not ended") == 1
 
 
 # Controller: Wolf writes its claim some seconds before it registers its cards

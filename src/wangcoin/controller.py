@@ -50,6 +50,8 @@ ALERT_S, ALERT_RETRY_S = 20, 600
 LATE_S = 60  # from then on an alert says when it was raised
 LEFT_S = 600  # that a live test may be without a decision
 WOLF_S = 60  # that running miners go on after Wolf's claim, until it names its cards
+NET_S = 15  # that a network may be up without a miner, until its end is asked for
+NET_ALERT_S = 300  # until an alert says that it does not end
 SLICE = "/wangcoin.slice"
 TEST_IDLE = "WANGCOIN_TEST_IDLE_S"
 # Taken out of the environment: systemctl would report to it as well, and systemd
@@ -440,6 +442,10 @@ class Controller:
             0.0,
         )  # see _watch_live_test()
         self.stops_fail_since: float | None = None
+        # Card -> since when its network is up without a miner, and when its end was
+        # last asked for (at first the same time).
+        self.alone: dict[int, list[float]] = {}
+        self.alone_told: set[int] = set()  # those whose alert has been raised
         self.wolf_waits_since: float | None = None
 
         self.sampler = None
@@ -510,7 +516,7 @@ class Controller:
         facts = self._facts(inside)
         sampled = only_sampled(facts)
         halts = self._guard_power(now) | self._guard_heat()
-        stops, starts, found = set(self.foreign), {}, {}
+        stops, starts, found, alone = set(self.foreign), {}, {}, set()
         for minor, card in self.cards.items():
             code, unit = ended[minor], units.get(miner_unit(minor))
             if code is not None:
@@ -560,12 +566,16 @@ class Controller:
             if 3 <= card.fails != fails and code in BROKEN:
                 text = f"card {minor} does not mine: {card.fails} failures in a row, "
                 self.alert(f"broken-{card.uuid}", f"{text}the last one: {BROKEN[code]}")
+            # After step(): a start that it has just ordered counts as a miner there.
+            if self._net_alone(card, unit, inside[minor], units):
+                alone.add(minor)
             self.used[card.uuid] = seen_used
             found[minor] = (card, seen, bool(out), used, want, hold)
         self._remove_permits()
         self._stop(stops, now)
         self._start(starts)
         self._read_kernel_log(now)
+        self._end_networks(alone, now)  # last: it may use up the time for commands
         self._write_status(found, decision, chosen, idle_s, live)
         notify("WATCHDOG=1")
 
@@ -698,6 +708,53 @@ class Controller:
             self.stops_fail_since = now
         elif now - self.stops_fail_since >= 60:
             raise RuntimeError("cannot stop a miner; without this service systemd does")
+
+    def _net_alone(self, card: Card, miner: dict | None, inside, units: dict) -> bool:
+        """Whether a card's network is up, and no miner runs, starts or ends in it."""
+        net = units.get(self._net_unit(card.minor))
+        return bool(
+            net
+            and net["ActiveState"] == "active"
+            and not net["Job"]
+            and not card.running
+            and inside is False
+            and miner
+            and _settled(miner)
+        )
+
+    def _end_networks(self, alone: set[int], now: float) -> None:
+        """Asks systemd to end each network that has been up without a miner for NET_S,
+        and again as often. A start that ends with a failed dependency leaves it up, and
+        no miner starts while it is. Only miner units may be stopped from here: PartOf=
+        in the network's unit takes it along, even if no miner runs. No miner is stopped
+        by this, so it is not one of _stop(): a failure does not end the controller."""
+        self.alone = {n: self.alone.get(n, [now, now]) for n in sorted(alone)}
+        self.alone_told &= alone
+        for minor, (since, _) in self.alone.items():
+            if now - since >= NET_ALERT_S and minor not in self.alone_told:
+                key, unit = f"net-{self.cards[minor].uuid}", self._net_unit(minor)
+                waiting = len(self.queue)
+                self.alert(
+                    key,
+                    f"card {minor} is not mined on: the network of its last run does "
+                    f"not end. As root, `systemctl stop {unit}` ends it",
+                )
+                # Once, also if it stays for days; but only what this call has queued
+                # is its alert. alert() holds the key back while that of an earlier
+                # time waits and for a day after one was sent: this one is not lost.
+                if len(self.queue) > waiting:
+                    self.alone_told.add(minor)
+        due = [n for n, (_, asked) in self.alone.items() if now - asked >= NET_S]
+        if not due:
+            return
+        tried = self.clock()  # later than `now` if the tick was slow up to here
+        if self._systemctl("stop", due) is False:  # in the next tick, then
+            return
+        for minor in due:
+            times = self.alone[minor]
+            if times[0] == times[1]:  # the first time; the next ones are not logged
+                log(f"card {minor}: stop: the network of its last run has not ended")
+            times[1] = tried
 
     def _start(self, starts: dict[int, Run]) -> None:
         if not starts:

@@ -6,6 +6,9 @@
 [Unit]
 Description=wangcoin network namespace of card %i
 StopWhenUnneeded=yes
+# A stop of the miner unit takes the network along, even if no miner ever ran in it:
+# a start that ends with a failed dependency leaves it up, and nothing else ends it.
+PartOf=wangcoin-miner@%i.service
 StartLimitIntervalSec=0
 
 [Service]

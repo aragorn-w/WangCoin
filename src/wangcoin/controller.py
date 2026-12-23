@@ -62,6 +62,7 @@ TIMES = ("throttle_s", "starved_s")
 TEST_PROFILE = "fake"  # earns nothing: the market job must not expect a payout for it
 
 NOT_STARTED = 256  # no exit status: the service never ran
+KEPT_OUT = 257  # nor did this one, because a service of the host was not up
 # LogNamespace= makes the miners need these two.
 JOURNAL = [f"systemd-journald{kind}@{'wangcoin'}.socket" for kind in ("", "-varlink")]
 # A drop-in of the host can bind the miners to a service of the host. systemd shows in
@@ -137,6 +138,7 @@ class Card:
     fails: int = 0  # in a row
     blocked_until: float = 0.0
     halted: str = ""  # why its miner was stopped for power or heat, for status
+    kept_out: int = 0  # starts in a row that a service of the host kept from running
     # From the samples since its miner was started.
     hot: int = 0  # in a row
     slowed_s: float = 0.0  # time with lower clocks for heat, less that without
@@ -161,8 +163,10 @@ def step(
         card.idle_since = now
     if card.running and seen.exit_code is not None:
         _ended(card, seen, now)
-    if card.running and now - card.started_at >= HOUR:
-        card.fails = 0
+    if card.running and seen.populated:
+        card.kept_out = 0
+        if now - card.started_at >= HOUR:
+            card.fails = 0
     may_run = may_start and not seen.used
     if card.running or seen.populated:
         if may_run and card.running and not card.asked_stop:
@@ -180,10 +184,14 @@ def step(
 
 
 def _ended(card: Card, seen: Seen, now: float) -> None:
+    if seen.exit_code != KEPT_OUT:
+        card.kept_out = 0
     if not card.asked_stop and not seen.used:
         card.idle_since = now
         fast = now - card.started_at < 60 and seen.exit_code not in REFUSED
-        if fast or seen.exit_code in BROKEN:
+        if seen.exit_code == KEPT_OUT:  # no failure of the miner: so no longer wait
+            card.kept_out += 1
+        elif fast or seen.exit_code in BROKEN:
             card.fails += 1
             if card.fails >= 3:
                 card.blocked_until = now + min(1800 * 2 ** (card.fails - 3), 14400)
@@ -441,6 +449,7 @@ class Controller:
         self.queued: dict[int, bool] = {}  # whether systemd took the last start
         # Card -> the services of the host that its miner's unit requires.
         self.required: dict[int, set[str]] = {}
+        self.down: dict[int, dict[str, str]] = {}  # of those: what kept a start out
         self.wipe: dict[int, str] = {}  # the driver with which data was left behind
         self.restarts: dict[int, int] = {}
         self.used: dict[str, str | None] = {}  # UUID -> why, from only_sampled()
@@ -562,7 +571,7 @@ class Controller:
             seen = Seen(out or used, inside[minor], net_active, code)
             if halt:  # the ten unused minutes begin again
                 card.halted, card.idle_since = halt, now
-            fails = card.fails
+            fails, kept_out = card.fails, card.kept_out
             order = step(card, seen, now, may_start, idle_s if test is None else 0)
             if order == "start":
                 self.cooling.discard(card.uuid)
@@ -575,6 +584,10 @@ class Controller:
             if 3 <= card.fails != fails and code in BROKEN:
                 text = f"card {minor} does not mine: {card.fails} failures in a row, "
                 self.alert(f"broken-{card.uuid}", f"{text}the last one: {BROKEN[code]}")
+            if 3 <= card.kept_out != kept_out:
+                text = f"no miner starts on card {minor}, maybe on others: "
+                text += f"{self._why_down(minor)}. The next tries come by themselves."
+                self.alert(f"kept-out-{','.join(self.down[minor])}", text)
             # After step(): a start that it has just ordered counts as a miner there.
             if self._net_alone(card, unit, inside[minor], units):
                 alone.add(minor)
@@ -707,19 +720,19 @@ class Controller:
         code = int(unit["ExecMainCode"])  # as in waitid(): 1 exited, 2 and 3 killed
         status = int(unit["ExecMainStatus"])
         invocation, before = unit["InvocationID"], self.runs[minor].before
-        ran = code and invocation not in ("", before)
+        new = invocation not in ("", before)
+        ran = code and new
         # A service of the host that does not come up is `activating` between systemd's
         # tries, and `failed` only after the last one: all but `active` counts. It has
         # kept out only a start whose miner was never seen: one that was seen has run.
         # (A miner that ended with 0 within a tick, before it was seen, while that
-        # service went down, cannot be told from a start that never ran. Both count as
-        # a failure that came at once; only the reason that is given differs.)
+        # service went down, cannot be told from a start that never ran.)
         blank = {"ActiveState": "not shown"}
-        down = [
-            f"{name} is {state}"
+        down = {
+            name: state
             for name in sorted(self.required.get(minor, ()))
             if (state := units.get(name, blank)["ActiveState"]) != "active"
-        ]
+        }
         kept_out = down and not ran and not self.runs[minor].seen
         if not kept_out:  # then what keeps a later start from running is said again
             self.said.pop(f"required {minor}", None)
@@ -742,12 +755,20 @@ class Controller:
             or (name.startswith("wangcoin-fwd-") and name.endswith(f"@{minor}.socket"))
         )
         if kept_out:
-            text = f"card {minor}: its start never ran: {', '.join(down)}"
+            self.down[minor] = down
+            text = f"card {minor}: its start never ran: {self._why_down(minor)}"
             self._say(f"required {minor}", text)
-            return NOT_STARTED
+            # Only when that is certain, and nothing else was in the way as well, is
+            # the card spared the longer waits after failures.
+            shown = all(name in units for name in down)
+            sure = shown and self.queued[minor] and not failed and not new
+            return KEPT_OUT if sure else NOT_STARTED
         # A miner that was seen has been started, whatever the start command said.
         took = self.queued[minor] or self.runs[minor].seen
         return 0 if took and not invocation and not failed else NOT_STARTED
+
+    def _why_down(self, minor: int) -> str:
+        return ", ".join(f"{name} is {how}" for name, how in self.down[minor].items())
 
     def _stop(self, minors: set[int], now: float) -> None:
         if not minors:
@@ -1329,6 +1350,8 @@ class Controller:
             why = f"unused for {idle:.0f} of {idle_s:.0f} s"
             if card.halted:
                 why += f"; its miner was stopped: {card.halted}"
+            if card.kept_out:
+                why += f"; its last start never ran: {self._why_down(card.minor)}"
         elif hold:
             why = hold
         elif self.wolf_waits_since is not None:

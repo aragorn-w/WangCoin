@@ -143,6 +143,22 @@ def test_three_fast_failures_block_1800_then_3600_up_to_14400():
     assert waits == [600, 600, 1800, 3600, 7200, 14400, 14400, 14400]
 
 
+def test_a_miner_that_runs_ends_the_row_of_kept_out_starts():
+    c = mining_card()
+    c.kept_out = 2
+    step(c, seen(net_active=True), c.started_at + 1, True)
+    assert c.kept_out == 2
+    step(c, seen(populated=True, net_active=True), c.started_at + 4, True)
+    assert c.kept_out == 0
+
+
+def test_an_hour_of_waiting_for_a_start_does_not_reset_the_failures():
+    c = mining_card()
+    c.fails = 2
+    step(c, seen(net_active=True), c.started_at + 3600, True)
+    assert c.fails == 2
+
+
 def test_an_hour_of_mining_resets_the_failures():
     c = mining_card()
     c.fails = 2
@@ -182,6 +198,40 @@ def test_a_broken_installation_counts_however_long_it_took(code):
     c = mining_card()
     fail(c, code, after=300)
     assert c.fails == 1
+
+
+def test_a_start_that_the_host_kept_out_says_nothing_about_the_miner():
+    """However often: ten unused minutes, and none of the longer waits. What fails after
+    it is a first failure."""
+    c = mining_card()
+    for n in range(1, 8):
+        now = fail(c, controller.KEPT_OUT, after=300 if n % 2 else 3)
+        assert (c.fails, c.kept_out) == (0, n)
+        assert step(c, IDLE, now + 599, True) is None
+        assert step(c, IDLE, now + 600, True) == "start"
+    fail(c, 1)
+    assert (c.fails, c.kept_out) == (1, 0)
+
+
+def test_a_kept_out_start_leaves_the_failures_before_it_as_they_are():
+    c = mining_card()
+    c.fails = 2
+    now = fail(c, controller.KEPT_OUT)
+    step(c, IDLE, now + 600, True)
+    assert c.fails == 2
+    now = fail(c, 1)
+    assert c.fails == 3 and step(c, IDLE, now + 1799, True) is None
+
+
+@pytest.mark.parametrize("used", [True, False])
+def test_a_kept_out_start_that_is_over_anyway_is_not_counted(used):
+    """Somebody uses the card, or the controller has taken the start back."""
+    c = mining_card()
+    c.kept_out = 1
+    c.asked_stop = not used
+    now = c.started_at + 3
+    step(c, seen("a job" if used else None, exit_code=controller.KEPT_OUT), now, True)
+    assert (c.fails, c.kept_out) == (0, 1)
 
 
 def test_a_shorter_idle_time_for_the_live_tests():
@@ -2295,17 +2345,52 @@ def test_only_services_that_are_not_wangcoins_own_are_asked_about(m):
 
 
 @pytest.mark.parametrize("ran_before", [False, True])
-@pytest.mark.parametrize(
-    "state", ["failed", "activating", "inactive", "deactivating", "not shown"]
-)
+@pytest.mark.parametrize("state", ["failed", "activating", "inactive", "deactivating"])
 def test_a_start_that_never_ran_while_its_host_service_is_not_up(
     m, capsys, state, ran_before
 ):
     never_ran(m, state, ran_before)
     lines = logged(capsys)
     assert f"card 0: its start never ran: {NEED} is {state}" in lines
+    assert "card 0: `mine fake` ended with 257" in lines
+    card = m.controller.cards[0]
+    assert (card.fails, card.kept_out) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "why", ["not shown", "one not shown", "its network", "not queued", "it was run"]
+)
+def test_a_start_that_something_else_may_have_kept_out_counts_as_a_failure(
+    m, capsys, why
+):
+    """The host's service is not up either, or nobody knows. The card then waits longer
+    after the third one, as after any failure."""
+    m.bound = {0: NEED}
+    m.unit(NEED)["ActiveState"] = "failed"
+    if why == "not shown":
+        m.unshown = {NEED}
+    if why == "one not shown":
+        m.bound = {0: f"{NEED} other.service"}
+        m.unshown = {"other.service"}
+    if why == "its network":
+        m.start = lambda minor: m.network(0).update(ActiveState="failed")
+    if why == "it was run":  # and failed before it had a process
+        run = {"ActiveState": "failed", "InvocationID": "7" * 32}
+        m.start = lambda minor: m.miner(0).update(run)
+    if why == "not queued":
+        m.failing = {"start"}
+    m.decide(cards=[0])
+    m.unmet = {0}
+    m.begin()
+    m.tick()
+    m.jump(597)
+    m.tick(2)
+    state = "not shown" if why == "not shown" else "failed"
+    lines = logged(capsys)
+    assert any(f"its start never ran: {NEED} is {state}" in line for line in lines)
     assert "card 0: `mine fake` ended with 256" in lines
-    assert m.controller.cards[0].fails == 1
+    card = m.controller.cards[0]
+    assert (card.fails, card.kept_out) == (1, 0)
 
 
 @pytest.mark.parametrize("ran_before, code", [(False, 0), (True, 256)])
@@ -2327,7 +2412,7 @@ def test_one_of_two_host_services_that_is_not_up_is_enough(m, capsys, down, up):
     left_up(m)
     lines = logged(capsys)
     assert f"card 0: its start never ran: {down} is failed" in lines
-    assert "card 0: `mine fake` ended with 256" in lines
+    assert "card 0: `mine fake` ended with 257" in lines
 
 
 def test_without_its_permit_such_a_start_stays_a_refusal(m, capsys):
@@ -2494,7 +2579,7 @@ def test_a_unit_that_was_only_shown_starting_has_not_run(m, capsys):
     del m.units[miner_unit(0)]  # systemd forgets it
     m.unit(NEED)["ActiveState"] = "failed"
     m.tick()
-    assert "card 0: `mine fake` ended with 256" in logged(capsys)
+    assert "card 0: `mine fake` ended with 257" in logged(capsys)
 
 
 @pytest.mark.parametrize("kind", ["network", "socket"])
@@ -2530,7 +2615,7 @@ def test_each_card_says_once_what_keeps_its_start_from_running(m, capsys):
     m.jump(597)
     m.tick(2)  # the starts, and their end
     next_try(m)
-    assert [m.controller.cards[n].fails for n in (0, 1)] == [2, 2]
+    assert [m.controller.cards[n].kept_out for n in (0, 1)] == [2, 2]
     lines = logged(capsys)
     for n in (0, 1):
         assert lines.count(f"card {n}: its start never ran: {NEED} is failed") == 1
@@ -2540,7 +2625,7 @@ def test_a_miner_that_was_never_seen_counts_as_kept_out_while_that_service_is_do
     m, capsys
 ):
     """Even if it ran and ended with 0 within a tick: systemd has forgotten it, and
-    nothing here can tell. It is a failure that came at once either way."""
+    nothing here can tell."""
     m.bound = {0: NEED}
     m.decide(cards=[0])
     m.begin()
@@ -2551,8 +2636,8 @@ def test_a_miner_that_was_never_seen_counts_as_kept_out_while_that_service_is_do
     m.ends(0, 0)  # before any tick has seen it
     m.unit(NEED)["ActiveState"] = "failed"
     m.tick()
-    assert "card 0: `mine fake` ended with 256" in logged(capsys)
-    assert m.controller.cards[0].fails == 1
+    assert "card 0: `mine fake` ended with 257" in logged(capsys)
+    assert m.controller.cards[0].kept_out == 1
 
 
 @pytest.mark.parametrize("need", [NEED, f"x-wangcoin-net@{0}.service"])
@@ -2572,15 +2657,79 @@ def test_the_third_start_that_such_a_service_keeps_from_running_alerts(m, state)
     """After a boot systemd has never run the miner's unit: by that unit alone, such a
     start cannot be told from a run that ended with 0."""
     never_ran(m, state)
-    for fails in (2, 3):
+    for kept_out in (2, 3):
         next_try(m)
-        assert m.controller.cards[0].fails == fails
+        assert m.controller.cards[0].kept_out == kept_out
     assert m.calls == ["stop 0: no permit", "start 0: mine fake"] * 2
     assert m.sent == []
     m.tick()
     ((_, text),) = m.sent
-    assert "card 0 does not mine: 3 failures in a row" in text
-    assert "its service does not start" in text
+    assert text == (
+        f"no miner starts on card 0, maybe on others: {NEED} is {state}. "
+        "The next tries come by themselves."
+    )
+
+
+def test_one_alert_for_all_cards_that_a_service_of_the_host_keeps_out(m):
+    m.bound = {**dict.fromkeys((0, 1), NEED), 2: "other.service"}
+    for name in (NEED, "other.service"):
+        m.unit(name)["ActiveState"] = "failed"
+    m.unmet = {0, 1, 2}
+    m.begin()
+    m.tick()
+    m.jump(597)
+    m.tick(2)
+    for _ in range(4):
+        next_try(m)
+    m.tick(4)
+    texts = [text for _, text in m.sent]
+    assert len(texts) == 2 and NEED in texts[0] and "other.service" in texts[1]
+
+
+def test_that_alert_comes_once_a_day(m):
+    never_ran(m, "failed")
+    for _ in range(150):  # ten minutes each: 25 hours
+        m.decide(cards=[0])
+        next_try(m)
+    m.tick()
+    texts = [text for _, text in m.sent if NEED in text]
+    assert len(texts) == 2
+
+
+def test_mining_goes_on_with_the_next_try_once_such_a_service_is_up_again(m):
+    """However long it was down."""
+    never_ran(m, "activating")
+    for _ in range(20):
+        m.decide(cards=[0])
+        next_try(m)
+    assert m.controller.cards[0].kept_out == 21
+    m.unit(NEED)["ActiveState"] = "active"
+    m.unmet = set()
+    m.tick(5)
+    m.jump(582)
+    m.tick()
+    assert m.pids[0]
+
+
+def test_a_kept_out_start_that_is_not_counted_does_not_alert(m):
+    """Somebody uses the card when the end of the third one is seen."""
+    never_ran(m, "failed")
+    next_try(m)
+    m.tick(5)
+    m.jump(582)
+    m.tick()  # the third start
+    m.host.cgroup("/user.slice/job.scope", True)
+    m.host.hold(0, target="/user.slice/job.scope")
+    m.tick(3)
+    assert not m.controller.cards[0].running
+    assert m.controller.cards[0].kept_out == 2 and m.sent == []
+
+
+def test_status_says_what_kept_the_last_start_out(m):
+    never_ran(m, "activating")
+    why = m.status(0)["why"]
+    assert why.startswith("unused for ")
+    assert why.endswith(f" of 600 s; its last start never ran: {NEED} is activating")
 
 
 def test_one_log_line_names_the_card_the_service_and_its_state(m, capsys):
@@ -2589,7 +2738,7 @@ def test_one_log_line_names_the_card_the_service_and_its_state(m, capsys):
     never_ran(m, "activating")
     assert logged(capsys).count(line + "activating") == 1
     next_try(m)
-    assert m.controller.cards[0].fails == 2
+    assert m.controller.cards[0].kept_out == 2
     assert not any(NEED in text for text in logged(capsys))
     m.unit(NEED)["ActiveState"] = "failed"  # systemd has given up
     next_try(m)
@@ -2629,7 +2778,7 @@ def test_that_line_comes_again_after_a_run(m, capsys):
     assert m.calls[-1] == "start 0: mine fake" and not m.controller.cards[0].running
     lines = logged(capsys)
     assert "card 0: `mine fake` ended with 0" in lines  # the run that was seen
-    assert "card 0: `mine fake` ended with 256" in lines  # the next start was not
+    assert "card 0: `mine fake` ended with 257" in lines  # the next start was not
     assert lines.count(line) == 1
 
 

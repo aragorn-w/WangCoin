@@ -182,6 +182,12 @@ def test_the_forwarder_ends_with_its_miner():
         assert ("StopWhenUnneeded", "yes") in settings(unit)
 
 
+def test_a_miner_starts_in_a_folder_of_its_own_that_it_may_write_to():
+    """Some make a folder where they are started; `/` is read-only."""
+    assert words(MINER_UNIT, "WorkingDirectory") == ["/tmp"]
+    assert "/tmp:size=512M,mode=1777" in words(MINER_UNIT, "TemporaryFileSystem")
+
+
 def test_a_stop_of_the_miner_unit_ends_its_network():
     """Also when no miner runs: a start that ends with a failed dependency leaves the
     network up, and the controller may stop no other unit."""

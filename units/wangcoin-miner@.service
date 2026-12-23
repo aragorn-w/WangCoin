@@ -15,6 +15,9 @@ ExecStart=/usr/bin/flock -n -x -E 75 /card.lock /opt/wangcoin/bin/launch %i
 User=wangcoin-m%i
 Slice=wangcoin.slice
 Environment=HOME=/tmp CUDA_CACHE_PATH=/tmp/cuda
+# A miner that makes a folder where it is started gets the unit's own /tmp: new at every
+# start, and gone with the miner.
+WorkingDirectory=/tmp
 KillSignal=SIGKILL
 TimeoutStartSec=20
 TimeoutStopSec=10

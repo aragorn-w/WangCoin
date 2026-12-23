@@ -8,7 +8,10 @@
 # ask `wangcoin-status --free UUID` and then call gpu-job, which removes a miner.
 # NAME says whose pause this is, for example your project. Each call makes a pause of its
 # own, which ends after TIME, or at a reboot. `wangcoin-resume NAME` ends all with a name.
-# Exit status: 0 done, 64 wrong usage, 76 a miner could not be stopped.
+# A card is named by its whole UUID. Once the NVIDIA driver names every card, one that it
+# does not list is refused; before that, as after a boot, the pause is made, with a note
+# that it may count for all cards.
+# Exit status: 0 done, 64 wrong usage or no such card, 76 a miner could not be stopped.
 #
 # It is a GPU job like any other: gpu-yield around a sleep, in a service of its own.
 usage() {
@@ -41,6 +44,42 @@ cards=${cards:-all}
 if [ ! -e /var/lib/wangcoin ] && [ ! -e /sys/fs/cgroup/wangcoin.slice ]; then
     echo "wangcoin is not installed, so there are no miners"
     exit 0
+fi
+# A pause for a card that nobody knows counts as use of every card, so such a name is
+# refused. The driver's files say the names without a GPU being opened. After a boot they
+# show "GPU-???" until something has opened the GPUs: then, or when a card has no such
+# file or no whole UUID in it, nobody can tell.
+if [ $# -gt 0 ]; then
+    # Written out: in some shells a range like 0-9 holds what the locale puts there.
+    hex='[0123456789abcdef]' known= all_known=yes
+    four=$hex$hex$hex$hex
+    for folder in /proc/driver/nvidia/gpus/*/; do
+        file=${folder}information this=
+        # The name stands where cards.py finds it: on a line that begins "GPU UUID:".
+        # 2> stands first, to keep the shell silent about a file that does not open.
+        # The test of $line takes a last line without a newline, at which read fails.
+        [ ! -r "$file" ] || while IFS= read -r line || [ -n "$line" ]; do
+            case $line in "GPU UUID:"*) this=${line#"GPU UUID:"} ;; esac
+        done 2>/dev/null <"$file"
+        # Without the blanks and tabs around it: the brackets hold a blank and a tab.
+        this=${this#"${this%%[! 	]*}"}
+        this=${this%"${this##*[! 	]}"}
+        case $this in
+        GPU-$four$four-$four-$four-$four-$four$four$four) known="$known $this" ;;
+        *) all_known= ;;
+        esac
+    done
+    if [ -n "$all_known" ]; then
+        for card; do
+            case " $known " in *" $card "*) continue ;; esac
+            echo "wangcoin-pause: $card is not the whole UUID of a card of this host." \
+                "The driver knows:$known" >&2
+            exit 64
+        done
+    else
+        echo "wangcoin-pause: the driver does not name every card yet, so this pause" \
+            "may count for all cards" >&2
+    fi
 fi
 read='import json, sys; print(json.load(open(sys.argv[1]))["gpu_yield"])'
 gpu_yield=$(python3 -I -c "$read" /etc/wangcoin/host.json 2>/dev/null)

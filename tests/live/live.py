@@ -2039,7 +2039,7 @@ def controller(live: Live) -> str:
     for how in ("KILL", "STOP", "restart"):
         before = live.mine()
         live.expect_start()
-        begin = time.monotonic()
+        begin, asked = time.monotonic(), time.time()
         if how == "restart":
             root("systemctl", "restart", CONTROLLER, seconds=120)
         else:
@@ -2059,7 +2059,7 @@ def controller(live: Live) -> str:
             root("systemctl", "kill", "-s", "KILL", CONTROLLER, ok=None)
             live.restart_controller()
         else:
-            nothing_starts(live, "right after a restart", "status=226/")
+            nothing_starts(live, "right after a restart", "status=226/", asked)
     live.mine()
     root("rm", "-f", live.p.state / "enabled")
     live.gone(live.cards, 30)
@@ -2068,13 +2068,30 @@ def controller(live: Live) -> str:
     return ", ".join(f"{how} {s} s" for how, s in took.items())
 
 
-def nothing_starts(live: Live, when: str, why: str) -> None:
-    """No miner runs, and systemd itself gives the reason why."""
+def nothing_starts(
+    live: Live, when: str, why: str, restarted: float | None = None
+) -> None:
+    """No miner runs, and systemd itself gives the reason why. With `restarted`, the time
+    just before the controller's restart, one more end is good: the controller says that
+    it stopped the miner, which it may do before systemd gets to the reason, and systemd
+    has finished no start of that miner since."""
     n = min(live.cards)
     since, unit = time.time(), cards.miner_unit(n)
     root("systemctl", "start", unit, ok=None)
     said = lambda: why in live.journal(since, "_PID=1", f"UNIT={unit}")  # noqa: E731
-    wait_until(said, 10, f"{when}: systemd says {why!r} about a miner's start")
+    what = f"{when}: systemd says {why!r} about a miner's start"
+    try:
+        wait_until(said, 10, what)
+    except Failed as error:
+        # Another failure than the 10 s without that text stays what it is.
+        if restarted is None or str(error) != f"{what}: not within 10 s":
+            raise
+        done = ("JOB_TYPE=start", "JOB_RESULT=done")
+        if live.journal(restarted, f"UNIT={unit}", *done):
+            raise Failed(f"systemd has started a miner {when}") from None
+        stops = live.journal(restarted, f"_SYSTEMD_UNIT={CONTROLLER}").splitlines()
+        if not any(line.startswith(f"card {n}: stop:") for line in stops):
+            raise
     end = time.monotonic() + 10
     while time.monotonic() < end:
         if live.pids(n):

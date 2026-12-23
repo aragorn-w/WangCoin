@@ -2559,6 +2559,220 @@ def test_a_start_without_a_permit_has_to_fail_for_that(
         live.nothing_starts(run, "after", "status=226/")
 
 
+# What systemd said about a start by hand that the restarted controller stopped after
+# 32 ms, before the unit's program ran, and what the controller said.
+UNIT_0 = live.cards.miner_unit(0)
+KILLED = f"""Starting {UNIT_0} - wangcoin miner on card 0...
+{UNIT_0}: Main process exited, code=killed, status=9/KILL
+{UNIT_0}: Failed with result 'signal'.
+Stopped {UNIT_0} - wangcoin miner on card 0.
+"""
+STOP = "card 0: stop: not sampled yet\n"
+NO_PERMIT = "Main process exited, code=exited, status=226/NAMESPACE\n"
+RAN = f"Started {UNIT_0} - wangcoin miner on card 0.\n"
+SKIPPED = (
+    f"{UNIT_0} - wangcoin miner on card 0 was skipped because of an"
+    " unmet condition check (ConditionPathExists=/var/lib/wangcoin/enabled).\n"
+)
+LATE = "after: systemd says 'status=226/' about a miner's start: not within 10 s"
+
+
+def play_journal(system, restarted, said, done, stops, n=0):
+    """The journal for nothing_starts(): systemd's lines about the start by hand, and
+    since `restarted` the starts that systemd has finished and the controller's lines.
+    An answer takes a second. It returns the times at which the answers came."""
+    unit, begun = f"wangcoin-miner@{n}.service", system.clock.time()
+    waited, came = system.clock.monotonic() + 10, []
+    found = {
+        ("_PID=1", f"UNIT={unit}"): (begun, said),
+        (f"UNIT={unit}", "JOB_TYPE=start", "JOB_RESULT=done"): (restarted, done),
+        ("_SYSTEMD_UNIT=wangcoin.service",): (restarted, stops),
+    }
+
+    def answer(words, text, real=system.answer):
+        if words[0] != "journalctl":
+            return real(words, text)
+        match = tuple(words[6:])
+        # At what there is since the restart, it looks once, and only after the 10 s.
+        assert "_PID=1" in match or system.clock.monotonic() >= waited
+        since, lines = found[match] if "_PID=1" in match else found.pop(match)
+        where = ["--namespace=+wangcoin", f"--since=@{since:.6f}", "-q", "-o", "cat"]
+        assert words[1:6] == where
+        system.clock.sleep(1)
+        came.append(system.clock.monotonic())
+        return 0, lines, ""
+
+    system.answer = answer
+    return came
+
+
+def looks_since_restart(system):
+    """What it asked the journal besides systemd's lines about the start by hand."""
+    return [call for call in system.called("journalctl") if "_PID=1" not in call]
+
+
+@pytest.mark.parametrize(
+    "said, done, stops, told, pid, why",
+    [
+        (KILLED, "", STOP, True, False, None),
+        ("", "", STOP, True, False, None),  # stopped before systemd had forked anything
+        (KILLED, "", STOP, False, False, LATE),  # nobody says when the restart was
+        # a finished start is what it names, with the controller's stop or without
+        (KILLED, RAN, STOP, True, False, "systemd has started a miner after"),
+        (KILLED, RAN, "", True, False, "systemd has started a miner after"),
+        (KILLED, "", "", True, False, LATE),
+        (KILLED, "", "card 1: stop: not sampled yet\n", True, False, LATE),
+        (KILLED, "", "card 0: `fake` ended with -9\n", True, False, LATE),
+        (KILLED, "", "ignored card 0: stop: not sampled yet\n", True, False, LATE),
+        (KILLED, "", "card 0: stop requested\n", True, False, LATE),
+        (KILLED, "", " " + STOP, True, False, LATE),  # not at the line's beginning
+        (KILLED, "", "card 1: stop: not sampled yet\n" + STOP, True, False, None),
+        (KILLED, "", STOP, True, True, "a miner was started after"),
+        (NO_PERMIT, RAN, "", True, False, None),  # systemd's reason: no look beyond it
+    ],
+)
+def test_a_start_that_the_restarted_controller_has_stopped_is_as_good(
+    system, monkeypatch, said, done, stops, told, pid, why
+):
+    """Then systemd does not get to the missing permit. The controller has to say that
+    it stopped the miner, and systemd must not have finished a start since the restart."""
+    system.refuse["systemctl start wangcoin-miner"] = (1, "failed")
+    restarted = system.clock.time() - 40
+    came = play_journal(system, restarted, said, done, stops)
+    run, looked = live.Live(), []
+
+    def pids(n):
+        looked.append(system.clock.monotonic())
+        return {7} if pid else set()
+
+    monkeypatch.setattr(run, "pids", pids)
+    more = (restarted,) if told else ()
+    if why:
+        with pytest.raises(live.Failed, match=why):
+            live.nothing_starts(run, "after", "status=226/", *more)
+    else:
+        live.nothing_starts(run, "after", "status=226/", *more)
+        # The watch lasts ten seconds from the journal's last answer, and no longer.
+        assert came[-1] + 9.5 <= looked[-1] <= came[-1] + 10
+    if not told or said == NO_PERMIT:
+        assert not looks_since_restart(system)
+
+
+@pytest.mark.parametrize("after", [0, 10])
+def test_a_journal_that_cannot_be_read_stays_a_failure(system, monkeypatch, after):
+    """Only ten seconds without systemd's reason let a stopped start pass, and not
+    another failure, even if it comes when the ten seconds are over."""
+    restarted = system.clock.time() - 40
+    play_journal(system, restarted, KILLED, "", STOP)
+    fails = system.clock.monotonic() + after
+    error = live.Failed("journalctl ended with 2: no journal")
+
+    def answer(words, text, real=system.answer):
+        found = real(words, text)  # takes a second, at whose end it may fail
+        if "_PID=1" in words and system.clock.monotonic() >= fails:
+            raise error
+        return found
+
+    system.answer = answer
+    run = live.Live()
+    monkeypatch.setattr(run, "pids", lambda n: set())
+    with pytest.raises(live.Failed) as failed:
+        live.nothing_starts(run, "after", "status=226/", restarted)
+    assert failed.value is error
+    assert not looks_since_restart(system)
+
+
+def test_a_reason_that_systemd_gives_after_nine_seconds_counts(system, monkeypatch):
+    """And then it looks at nothing that there is since the restart."""
+    restarted = system.clock.time() - 40
+    play_journal(system, restarted, NO_PERMIT, RAN, "")
+    comes = system.clock.monotonic() + 9
+
+    def answer(words, text, real=system.answer):
+        if "_PID=1" in words and system.clock.monotonic() < comes:
+            return 0, "", ""
+        return real(words, text)
+
+    system.answer = answer
+    run = live.Live()
+    monkeypatch.setattr(run, "pids", lambda n: set())
+    live.nothing_starts(run, "after", "status=226/", restarted)
+    assert not looks_since_restart(system)
+
+
+@pytest.mark.parametrize("said, looks", [(KILLED, 2), (NO_PERMIT, 0)])
+def test_a_miner_that_comes_late_in_the_watch_is_seen(system, monkeypatch, said, looks):
+    """The watch lasts ten seconds from the last that it read in the journal: after a
+    start that the controller has stopped, and after systemd's reason all the same."""
+    restarted = system.clock.time() - 40
+    came = play_journal(system, restarted, said, "", STOP)
+    run = live.Live()
+
+    def pids(n):
+        assert len(looks_since_restart(system)) == looks  # the watch comes after them
+        return {7} if system.clock.monotonic() >= came[-1] + 9.9 else set()
+
+    monkeypatch.setattr(run, "pids", pids)
+    with pytest.raises(live.Failed, match="a miner was started after"):
+        live.nothing_starts(run, "after", "status=226/", restarted)
+
+
+def test_the_card_is_the_lowest_of_the_run_and_any_reason_of_a_stop_counts(
+    system, monkeypatch
+):
+    """The unit that it starts, the controller's line and the watch are that card's."""
+    restarted = system.clock.time() - 40
+    play_journal(system, restarted, "", "", "card 2: stop: GPU claim x\n", 2)
+    run, watched = live.Live(), set()
+    del run.cards[0], run.cards[1]
+    monkeypatch.setattr(run, "pids", lambda n: watched.add(n) or set())
+    live.nothing_starts(run, "after", "status=226/", restarted)
+    assert system.called("systemctl") == [f"systemctl start {live.cards.miner_unit(2)}"]
+    assert watched == {2}
+
+
+@pytest.mark.parametrize("said", [SKIPPED, NO_PERMIT])
+def test_the_reason_is_the_one_that_the_caller_names(system, monkeypatch, said):
+    """While mining is switched off it is another one than the missing permit."""
+    play_journal(system, None, said, "", "")
+    run, why = live.Live(), "unmet condition check"
+    monkeypatch.setattr(run, "pids", lambda n: set())
+    if said == SKIPPED:
+        live.nothing_starts(run, "off", why)
+    else:
+        late = f"off: systemd says {why!r} about a miner's start: not within 10 s"
+        with pytest.raises(live.Failed, match=late):
+            live.nothing_starts(run, "off", why)
+
+
+def test_the_case_says_when_it_restarted_the_controller(system, monkeypatch):
+    """The time is from before the restart, and goes with the start right after it."""
+    run = live.Live()
+    run.begin()
+    asked, seen = [], []
+
+    def answer(words, text, real=system.answer):
+        if words[:2] == ["systemctl", "restart"]:
+            asked.append(system.clock.time())
+            system.clock.sleep(2)  # so a time taken after the restart is another one
+            [system.stop(n) for n in ORDER]  # the miners are bound to the controller
+        return real(words, text)
+
+    def nothing_starts(_, when, why, restarted=None):
+        seen.append((when, why, restarted))
+
+    system.answer = answer
+    monkeypatch.setattr(live, "alive", lambda pid: False)
+    monkeypatch.setattr(run, "gone", lambda *_: 0)  # System leaves the miners there
+    monkeypatch.setattr(live, "nothing_starts", nothing_starts)
+    live.controller(run)
+    (before,) = asked
+    assert seen == [
+        ("right after a restart", "status=226/", before),
+        ("while mining is switched off", "unmet condition check", None),
+    ]
+
+
 @pytest.mark.parametrize(
     "exits, why",
     [

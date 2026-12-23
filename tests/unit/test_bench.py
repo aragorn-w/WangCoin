@@ -126,6 +126,7 @@ def test_a_trial_in_which_cards_join_one_after_the_other(abc):
     """So that each one's share of the power shows. The minutes count from the last."""
     begin = abc.world.now = NOON + 100
     blocks = bench.trial(abc.root, "pearl-b", [2, 0, 3], 30, begin, apart=7)
+    assert {b["profile"] for b in blocks} == {"pearl-b"}
     assert [(b["cards"], b["from"] - begin, b["to"] - begin) for b in blocks] == [
         ([2], 0, 420),
         ([2, 0], 420, 840),
@@ -136,6 +137,7 @@ def test_a_trial_in_which_cards_join_one_after_the_other(abc):
         abc.pass_minutes(5)
         seen.append(abc.world.decision["cards"])
         if seen[-1]:
+            assert abc.world.decision["profile"] == "pearl-b"
             runs.add(abc.world.memory["running"]["since"])
     assert seen[:3] == [[2], [2, 0], [2, 0, 3]] and seen[7] == [2, 0, 3]
     assert abc.world.decision["profile"] is None
@@ -160,6 +162,14 @@ def test_report_of_a_trial_with_several_cards(tmp_path):
     assert text.endswith("credited work to w1, w2, w3\n")
 
 
+@pytest.mark.parametrize(
+    "cards, minutes, apart", [([2, 0, 3], 60, 690), ([2], 1440, 7), ([2], 1440, 9999)]
+)
+def test_a_trial_may_take_a_whole_day(abc, cards, minutes, apart):
+    blocks = bench.trial(abc.root, "pearl-b", cards, minutes, NOON, apart=apart)
+    assert blocks[-1]["to"] - blocks[0]["from"] == 24 * 3600
+
+
 def test_clear_in_the_middle_of_a_trial_with_several_cards(abc):
     begin = NOON + 100
     first, second, _ = bench.trial(abc.root, "pearl-b", [2, 0, 3], 30, begin)
@@ -169,7 +179,14 @@ def test_clear_in_the_middle_of_a_trial_with_several_cards(abc):
 
 @pytest.mark.parametrize(
     "cards, minutes, apart",
-    [([1, 1], 10, 7), ([0, 1], 10, 6), ([0, 1], 6, 7), ([0], 6, 7), ([0, 1], 10, 0)],
+    [
+        ([1, 1], 10, 7),
+        ([1, 2, 1], 10, 7),
+        ([0, 1], 10, 6),
+        ([0, 1], 6, 7),
+        ([0], 6, 7),
+        ([0, 1], 10, 0),
+    ],
 )
 def test_a_trial_that_makes_no_sense(abc, cards, minutes, apart):
     with pytest.raises(bench.Refused):
@@ -192,15 +209,29 @@ def test_a_trial_that_makes_no_sense(abc, cards, minutes, apart):
         (lambda x: bench.trial(x.root, "pearl-a", [0, 7], 10, NOON), "no card 7"),
         (
             lambda x: bench.trial(x.root, "pearl-a", [0], 0, NOON),
-            "7 minutes: the market job",
+            "^a trial takes at least 7 minutes: the market job looks only every 5 minutes$",
         ),
         (
             lambda x: bench.trial(x.root, "pearl-a", [0], 6, NOON),
-            "7 minutes: the market job",
+            "^a trial takes at least 7 minutes: the market job looks only every 5 minutes$",
         ),
         (
             lambda x: bench.trial(x.root, "pearl-a", [0, 1], 10, NOON, 6),
             "7 minutes apart",
+        ),
+        (lambda x: bench.trial(x.root, "pearl-a", [0], 1441, NOON), "within a day"),
+        (lambda x: bench.trial(x.root, "pearl-a", [0], 10**309, NOON), "within a day"),
+        (
+            lambda x: bench.trial(x.root, "pearl-a", [0, 1], 10, float(NOON), 10**309),
+            "within a day",
+        ),
+        (
+            lambda x: bench.trial(x.root, "pearl-a", [0, 1, 2], 7, NOON, 720),
+            "within a day",
+        ),
+        (
+            lambda x: bench.trial(x.root, "pearl-a", [0, 1], 10, NOON, 1431),
+            "within a day",
         ),
         (lambda x: bench.trial(x.root / "no", "pearl-a", [0], 10, NOON), "no profile"),
     ],
@@ -740,14 +771,22 @@ def test_the_commands(abc, monkeypatch, capsys):
     abc.pass_minutes(10)
     bench.main(["trial", "pearl-a", "--card", "3"], abc.root)
     assert abc.json("bench.json")[0]["cards"] == [3]
-    for more, gap in ([], 420), (["--apart", "8"], 480):
+    for more, gap, length in (
+        ([], 420, 600),
+        (["--apart", "8", "--minutes", "7"], 480, 420),
+    ):
         bench.main(["clear"], abc.root)
         abc.pass_minutes(10)
         words = ["trial", "pearl-a", "--card", "3", "--card", "1", *more]
         bench.main(words, abc.root)
-        first, second = abc.json("bench.json")[-2:]
-        assert (first["cards"], second["cards"]) == ([3], [3, 1])
-        assert second["from"] - first["from"] == gap
+        first, second = abc.json("bench.json")
+        begin = abc.world.now
+        assert [
+            (b["profile"], b["cards"], b["from"], b["to"]) for b in (first, second)
+        ] == [
+            ("pearl-a", [3], begin, begin + gap),
+            ("pearl-a", [3, 1], begin + gap, begin + gap + length),
+        ]
 
 
 def test_nothing_is_written_to_a_host_without_wangcoin(tmp_path):

@@ -174,6 +174,8 @@ def trial(
             f"cards join at least {MARK_S // 60} minutes apart: the market job looks "
             "only every 5 minutes"
         )
+    if 60 * (minutes + (len(cards) - 1) * apart) > 24 * HOUR:
+        raise Refused("a trial ends within a day: `plan` is for whole hours")
     starts = [now + 60 * apart * count for count in range(len(cards))]
     ends = [*starts[1:], starts[-1] + 60 * minutes]
     blocks = [

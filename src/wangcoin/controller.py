@@ -111,6 +111,11 @@ XID_OF_PROGRAMS = {
 READINGS = 4  # that a start goes by, one in every tick
 FAR = 1.15  # times the limit: all miners on that supply stop at once
 SETTLE_S = 8  # after a stop, until the next one: the readings are 3 to 6 s behind
+# A sensor can stop answering while its supply works on, and the host may put it right
+# within a minute or two. The miners stop as for any supply that cannot be read. But a
+# card whose miner stops for nothing else keeps its unused time, once in CALM_S, counted
+# from the last such stop that systemd took.
+CALM_S = 600
 # A card also draws through its slot, which another supply can feed: at most so many watts.
 SLOT_W = 75
 # Heat, in degrees Celsius. nvidia-smi says of the RTX 3090: the card tries to stay at 83,
@@ -139,6 +144,7 @@ class Card:
     blocked_until: float = 0.0
     halted: str = ""  # why its miner was stopped for power or heat, for status
     kept_out: int = 0  # starts in a row that a service of the host kept from running
+    spared_at: float = float("-inf")  # the tick whose stop systemd took and spared it
     # From the samples since its miner was started.
     hot: int = 0  # in a row
     slowed_s: float = 0.0  # time with lower clocks for heat, less that without
@@ -213,9 +219,16 @@ class Supply:
     misses: int = 0  # in a row
     why: str = ""  # of the last one
     stopped_at: float = float("-inf")
+    unread: bool = False  # two misses in a row or more, as the last tick left it
 
     def __str__(self) -> str:
         return f"power supply {self.name}"
+
+    def begins(self) -> bool:
+        """Once in a tick, after the reading: whether it has just begun that the supply
+        cannot be read. One good reading in between, and it begins anew."""
+        begins, self.unread = self.misses >= 2 and not self.unread, self.misses >= 2
+        return begins
 
     def take(self, code: int, output: bytes) -> None:
         """A reading: exit status and output of `cat`."""
@@ -474,6 +487,7 @@ class Controller:
         self.good_at = float("-inf")  # when the last good one came in
         self.supplies = [Supply(**given) for given in host["supplies"]]
         self.mined_at = float("-inf")  # when a miner was last seen
+        self.spared: set[int] = set()  # stops under way that left the unused time alone
         self.miner_pids: dict[int, set[int]] = {}
 
         # What a controller before this one left behind.
@@ -533,8 +547,11 @@ class Controller:
         ended = {n: self._exit_code(n, units, inside[n]) for n in self.cards}
         facts = self._facts(inside)
         sampled = only_sampled(facts)
-        halts = self._guard_power(now) | self._guard_heat()
+        halts, hot = self._guard_power(now, ended), self._guard_heat()
+        halts, renew = halts | hot, self.renew | hot.keys()
+        spare = self.spare - renew
         stops, starts, found, alone = set(self.foreign), {}, {}, set()
+        sparing = set()  # stops that leave the ten minutes alone, if systemd takes them
         for minor, card in self.cards.items():
             code, unit = ended[minor], units.get(miner_unit(minor))
             if code is not None:
@@ -551,12 +568,19 @@ class Controller:
             want, test = self._want(card, decision, driver)
             halt = halts.get(minor)
             hold = None if out or used else self._hold(card)
-            if card.running and code is None:
-                may_start = (
-                    want == self.runs[minor].permit
-                    and minor not in restart
-                    and not halt
-                )
+            going = card.running and code is None  # no end of its run was seen
+            same = going and want == self.runs[minor].permit and minor not in restart
+            # Wolf has a claim, but has not said which cards: nothing starts then, nor
+            # may a start go on that systemd has only queued.
+            wolf = facts.wolf_waits_s is not None and not inside[minor]
+            # Whether nothing but a halt ends a run that is plainly there: its miner in
+            # the cgroup, its unit active with nothing queued. (Somebody who uses the
+            # card ends it, too: that is for step() to see.)
+            alive = same and inside[minor] is True and unit is not None
+            if alive:  # and systemd says both in as many words
+                alive = unit.get("ActiveState") == "active" and unit.get("Job") == ""
+            if going:
+                may_start = same and not halt
             else:
                 may_start = (
                     want is not None
@@ -565,14 +589,27 @@ class Controller:
                     and unit is not None
                     and _settled(unit)
                 )
-            if facts.wolf_waits_s is not None and not inside[minor]:
-                may_start = False  # nor may a start that systemd has only queued
+            if wolf:
+                may_start = False
             net_active = self._net_active(minor, units)
             seen = Seen(out or used, inside[minor], net_active, code)
-            if halt:  # the ten unused minutes begin again
-                card.halted, card.idle_since = halt, now
+            if halt:
+                card.halted = halt
+            # The ten unused minutes begin again, unless the supply is the only reason
+            # that such a run ends: also for a spared stop that is still under way when
+            # another reason comes.
+            another = (minor in spare and not alive) or (
+                minor in self.spared and not same
+            )
+            if minor in renew or another:
+                card.idle_since = now
+                self.spared.discard(minor)
             fails, kept_out = card.fails, card.kept_out
             order = step(card, seen, now, may_start, idle_s if test is None else 0)
+            if card.idle_since is None:  # somebody uses it
+                self.spared.discard(minor)
+            elif minor in spare and alive and order == "stop":
+                sparing.add(minor)
             if order == "start":
                 self.cooling.discard(card.uuid)
                 starts[minor] = Run(want, test, driver, unit["InvocationID"])
@@ -595,6 +632,14 @@ class Controller:
             found[minor] = (card, seen, bool(out), used, want, hold)
         self._remove_permits()
         self._stop(stops, now)
+        if self.stops_fail_since is None:
+            for minor in sparing:
+                self.cards[minor].spared_at = now
+            self.spared |= sparing
+        else:  # systemd has not taken the stops: no card is spared by one of them
+            for minor in (self.spared | sparing) & stops:
+                self.cards[minor].idle_since = now
+            self.spared -= stops
         self._start(starts)
         self._read_kernel_log(now)
         self._end_networks(alone, now)  # last: it may use up the time for commands
@@ -844,16 +889,31 @@ class Controller:
 
     # Power and heat
 
-    def _guard_power(self, now: float) -> dict[int, str]:
-        """The cards whose miner has to stop, and why."""
-        halts = {}
+    def _guard_power(self, now: float, ended: dict) -> dict[int, str]:
+        """The cards whose miner has to stop, and why. `self.renew` proposes those whose
+        ten unused minutes begin again, also one whose stop is already under way. That
+        is every one of them, but for a miner that stops only because a supply cannot be
+        read, and that for the first time in CALM_S: `self.spare` proposes those. The
+        tick knows the rest: whether the miner was plainly running, what else stops it,
+        whether somebody uses its card, and whether systemd takes the stop."""
+        halts, renew, spare = {}, set(), set()
         everywhere = [card for card in self.cards.values() if card.running]
+        # A spared stop that is still under way gets the ten minutes if more comes on
+        # top (a supply that begins not to be read, be it the same one after a good
+        # reading), and so does one whose run has not ended as our stop ends it: killed.
+        renew |= {n for n in self.spared if ended[n] not in (None, EVICTED)}
+        self.spared &= {
+            card.minor
+            for card in everywhere
+            if card.asked_stop and ended[card.minor] is None
+        }
         if everywhere:
             self.mined_at = now
         for supply in self.supplies:
             mined = self._mined(supply)
             running = [card for card in mined if not card.asked_stop]
             stop = []
+            begins = supply.begins()
             if supply.misses >= 2:
                 why = f"{supply} cannot be read: {supply.why}"
                 self.alert(
@@ -861,11 +921,15 @@ class Controller:
                 )
                 # Those on another supply, too: they draw from this one through the slot.
                 stop = [card for card in everywhere if not card.asked_stop]
+                again = {c.minor for c in stop if now - c.spared_at < CALM_S}
+                spare |= {card.minor for card in stop} - again
+                renew |= again | (self.spared if begins else set())
             elif supply.fresh and supply.loads[-1] > supply.watts:
                 load = supply.loads[-1]
                 why = f"{supply} was at {load:.0f} W of {supply.watts} W"
                 if mined and load > FAR * supply.watts:
                     stop = running
+                    renew |= {card.minor for card in mined} & self.spared
                 elif now - supply.stopped_at >= SETTLE_S:
                     # Without a miner of its own: one that draws from it through the slot.
                     others = [card for card in everywhere if not card.asked_stop]
@@ -876,9 +940,11 @@ class Controller:
                 if now - self.mined_at >= SETTLE_S:
                     text = f"{why}, and no miner runs: this is other work"
                     self.alert(f"overload-{supply.name}", text)
+                renew |= {card.minor for card in stop}
             if stop:
                 supply.stopped_at = now
                 halts |= dict.fromkeys((card.minor for card in stop), why)
+        self.renew, self.spare = renew, spare - renew
         return halts
 
     def _read(self, supply: Supply) -> None:

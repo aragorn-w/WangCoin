@@ -18,11 +18,13 @@ from conftest import BOOT, EARLIER_BOOT, GPUS, uuid
 from wangcoin import controller
 from wangcoin.cards import Hold, miner_unit
 from wangcoin.controller import (
+    CALM_S,
     READINGS,
     Card,
     Controller,
     Facts,
     Seen,
+    Supply,
     step,
     used_reason,
 )
@@ -3183,6 +3185,16 @@ def test_no_start_before_the_supply_has_been_read_for_twelve_seconds(m):
     assert m.mined() == [0, 1]
 
 
+def unread(m, ticks, name="left"):
+    """The sensor fails until the controller has seen for so many ticks that the supply
+    cannot be read; the first of them is the one with the second miss. The reader that
+    the last of them starts still fails: so does the reading of the next tick, and the
+    one after it is good again."""
+    m.sensor[name] = {"status": 1}
+    m.tick(3 + ticks - 1)
+    del m.sensor[name]
+
+
 BAD_SENSORS = [
     {"status": 1, "output": ""},  # the supply does not answer the driver
     {"output": ""},
@@ -3247,6 +3259,551 @@ def test_a_supply_that_hangs(m, unkillable):
     m.tick(20)
     if unkillable:  # never two that hang
         assert len(m.readers) == count + 1
+
+
+def test_after_a_supply_was_not_read_the_ten_minutes_do_not_begin_anew(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    idle = {n: card.idle_since for n, card in m.controller.cards.items()}
+    unread(m, 10)
+    assert m.calls == [f"stop {minor}: no permit" for minor in range(4)]
+    assert m.mined() == [] and "left cannot be read" in m.status(3)["why"]
+    assert idle == {n: card.idle_since for n, card in m.controller.cards.items()}
+    m.calls.clear()
+    m.tick(1 + READINGS - 1)
+    assert m.calls == []  # one reading too few
+    m.tick()
+    assert m.mined() == [0, 1, 2, 3]
+
+
+def test_the_second_time_in_ten_minutes_the_cards_wait(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    unread(m, 5)
+    m.tick(1 + READINGS)
+    assert m.mined() == [0, 1]
+    m.tick(CALM_S // 3 - 5 - 1 - READINGS - 3)  # 597 s after that stop
+    m.calls.clear()
+    unread(m, 1)
+    assert m.calls == ["stop 0: no permit", "stop 1: no permit"]
+    m.tick(READINGS + 2)
+    status = m.status(0)
+    assert m.mined() == [] and status["why"].startswith("unused for")
+    assert "left cannot be read" in status["why"]
+    m.tick(199 - READINGS - 2)
+    assert m.mined() == [] and m.status(0)["idle_s"] == 597
+    m.tick()
+    assert m.mined() == [0, 1]  # ten minutes after that stop
+
+
+def test_ten_minutes_after_the_first_time_it_is_the_first_time_again(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    unread(m, 5)
+    m.tick(1 + READINGS)
+    m.tick(CALM_S // 3 - 5 - 1 - READINGS - 2)  # 600 s after that stop
+    m.calls.clear()
+    unread(m, 1)
+    cards = m.controller.cards
+    assert m.calls == ["stop 0: no permit", "stop 1: no permit"] and m.mined() == []
+    assert {cards[0].spared_at, cards[1].spared_at} == {m.now}
+    m.tick(1 + READINGS)
+    assert m.mined() == [0, 1]
+
+
+def test_each_card_has_its_own_first_time(m):
+    m.supply("left", 1200, 0, 1)
+    hold_file = m.host.hold(1, "sticky", "wolf")
+    warmed_up(m)
+    hold_file.unlink()
+    m.tick(190)  # card 1 has been unused for almost ten minutes
+    assert m.mined() == [0]
+    unread(m, 2)  # the first time for card 0
+    m.tick(1 + READINGS)
+    ticks_until(m, lambda: m.mined() == [0, 1], limit=6)
+    m.tick(20)
+    m.calls.clear()
+    unread(m, 2)  # again for card 0, but the first time for card 1
+    assert m.calls == ["stop 0: no permit", "stop 1: no permit"]
+    m.tick(1 + READINGS)
+    assert m.mined() == [1] and m.status(0)["why"].startswith("unused for")
+
+
+@pytest.mark.parametrize("what", ["restart", "foreign", "profile"])
+def test_a_miner_that_had_to_stop_anyway_is_not_spared(m, what):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    if what == "restart":
+        m.decide(restart={"1": 1})
+    elif what == "foreign":
+        (m.p.run / "permit/1").write_text("mine another\n")
+    else:
+        m.decide(cards=[0])
+    m.tick()  # the supply cannot be read, and card 1 has another reason to stop
+    cards = m.controller.cards
+    assert m.calls[:2] == ["stop 0: no permit", "stop 1: no permit"]
+    assert cards[0].spared_at == m.now and cards[1].spared_at == float("-inf")
+    assert cards[1].idle_since == m.now and m.controller.spared == {0}
+
+
+def test_a_card_that_is_hot_too_has_to_wait_its_ten_minutes(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    heat(m, 1, temp=90)
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    assert m.calls == []
+    m.tick()  # both stops in the same tick
+    assert m.calls == ["stop 0: no permit", "stop 1: no permit"]
+    assert m.controller.cards[0].spared_at == m.now and m.controller.spared == {0}
+    assert m.controller.cards[1].spared_at == float("-inf")
+    m.sensor.clear()
+    heat(m, 1, temp=60)
+    m.tick(READINGS + 3)
+    why = m.status(1)["why"]
+    assert m.mined() == [0] and why.startswith("unused for") and "88 C" in why
+
+
+def test_a_card_that_somebody_uses_after_the_stop_has_to_wait_its_ten_minutes(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.sensor["left"] = {"status": 1}
+    m.tick(6)
+    hold_file = m.host.hold(1, "sticky", "wolf")
+    m.tick(2)
+    hold_file.unlink()
+    m.sensor.clear()
+    m.tick(READINGS + 3)
+    assert m.mined() == [0] and m.status(1)["why"].startswith("unused for")
+
+
+def test_a_card_that_somebody_takes_while_its_miner_is_ending(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0, 1}
+    unread(m, 1)
+    assert m.controller.spared == {0, 1}
+    m.host.hold(1, "sticky", "wolf")
+    m.tick()
+    assert m.controller.spared == {0} and m.controller.cards[1].idle_since is None
+
+
+@pytest.mark.parametrize("end", [None, 1, 0, "KILL"])
+def test_a_stop_that_systemd_refuses_spares_no_card(m, end):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.failing = {"stop"}
+    unread(m, 1)
+    cards, at = m.controller.cards, m.now
+    assert m.mined() == [0, 1] and m.controller.spared == set()
+    assert cards[0].idle_since == at and cards[1].idle_since == at
+    assert {cards[0].spared_at, cards[1].spared_at} == {float("-inf")}
+    if end is not None:
+        m.ends(1, end)  # whatever its miner does before systemd takes the stop
+    m.tick(2)
+    m.failing = set()
+    m.tick(1 + READINGS + 2)
+    assert m.mined() == [] and m.status(1)["why"].startswith("unused for")
+    assert cards[0].idle_since == at and cards[1].idle_since == at
+
+
+@pytest.mark.parametrize("what", ["restart", "profile"])
+def test_another_reason_that_comes_while_the_miner_is_ending(m, what):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0, 1}
+    unread(m, 1)
+    m.tick()
+    cards = m.controller.cards
+    assert m.controller.spared == {0, 1} and cards[1].idle_since < m.now - 600
+    m.decide(restart={"1": 1}) if what == "restart" else m.decide(cards=[0])
+    m.tick()  # card 1 has another reason for its stop now
+    assert m.controller.spared == {0}
+    assert cards[1].idle_since == m.now and cards[0].idle_since < m.now - 600
+    m.stuck = set()
+    m.decide()  # both cards may be mined on again
+    m.tick(1 + READINGS + 2)
+    assert m.mined() == [0] and m.status(1)["why"].startswith("unused for")
+
+
+@pytest.mark.parametrize(
+    "end,code",
+    [
+        (1, 1),
+        (75, 75),
+        ("shown", 0),
+        (0, 77),
+        ("TERM", -15),
+        ("oom", 137),
+        ("KILL", -9),
+    ],
+)
+def test_a_miner_that_ends_while_its_spared_stop_is_under_way(m, capsys, end, code):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0, 1}
+    unread(m, 1)
+    cards = m.controller.cards
+    assert m.controller.spared == {0, 1}
+    idle = cards[1].idle_since
+    if end == "shown":  # systemd still shows the run that has ended with 0
+        m.miner(1).update(ActiveState="inactive", ExecMainCode="1", ExecMainStatus="0")
+        m.miner(1)["Result"] = "success"
+        m.populate(1)
+    elif end == "oom":  # killed, but by the kernel for its memory
+        m.ends(1, "KILL", "oom-kill")
+    else:  # one that ended with 0 is forgotten at once: that looks like no permit
+        m.ends(1, end)
+    logged(capsys)
+    m.tick()
+    assert f"card 1: `mine fake` ended with {code}" in logged(capsys)
+    assert m.controller.spared == {0}
+    # Only a miner that was killed has ended as our stop ends it.
+    assert cards[1].idle_since == (idle if end == "KILL" else m.now)
+    m.stuck = set()
+    m.tick(1 + READINGS + 2)
+    assert m.mined() == ([0, 1] if end == "KILL" else [0])
+
+
+def test_heat_that_comes_while_a_spared_stop_is_under_way(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0, 1}
+    unread(m, 1)
+    cards, idle = m.controller.cards, m.controller.cards[1].idle_since
+    assert m.controller.spared == {0, 1}
+    heat(m, 1, temp=90)
+    ticks_until(m, lambda: 1 not in m.controller.spared)
+    assert cards[1].idle_since == m.now and cards[0].idle_since == idle
+    assert m.controller.spared == {0}
+
+
+def test_a_test_that_ends_in_the_tick_of_the_stop_leaves_its_card_to_wait(m):
+    m.supply("left", 1200, 0, 1)
+    m.residue(0, f"{uuid('c')} 599.00 clean")  # card 0 needs its test of the memory
+    m.decide(cards=[0])
+    m.begin()
+    ticks_until(m, lambda: m.calls, limit=210)
+    assert m.calls == ["start 0: test residue"]
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    m.ends(0, 10)  # passed
+    m.tick()
+    card = m.controller.cards[0]
+    assert card.idle_since == m.now and card.spared_at == float("-inf")
+    del m.sensor["left"]
+    m.tick(1 + READINGS + 2)
+    assert m.mined() == [] and m.status(0)["why"].startswith("unused for")
+
+
+def test_wolf_does_not_end_a_run_that_our_stop_has_already_emptied(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0}
+    unread(m, 1)
+    cards, idle = m.controller.cards, m.controller.cards[0].idle_since
+    m.populate(0)  # its processes have gone, and systemd has not finished the unit
+    m.miner(0)["Job"] = "9"
+    wolf = claim(m)
+    m.tick(2)
+    assert m.controller.spared == {0} and cards[0].idle_since == idle
+    m.host.hold(1, "sticky", "wolf")  # Wolf takes the other card
+    m.stuck = set()
+    m.miner(0)["Job"] = ""
+    m.ends(0, "KILL")
+    m.tick(READINGS + 3)
+    assert wolf.exists() and m.mined() == [0]
+
+
+def test_a_start_that_is_only_queued_is_taken_back_and_not_spared(m):
+    m.supply("left", 1200, 0, 1)
+    m.begin()
+    m.tick(198)
+    m.start = lambda minor: m.miner(minor).update(Job="7")
+    ticks_until(m, lambda: m.permit(0))
+    m.calls.clear()
+    unread(m, 1)  # no miner had begun
+    card = m.controller.cards[0]
+    assert m.calls == ["stop 0: no permit", "stop 1: no permit"]
+    assert card.spared_at == float("-inf") and card.idle_since == m.now
+    assert m.controller.spared == set()
+
+
+@pytest.mark.parametrize("state", ["deactivating", "queued", "empty"])
+def test_a_run_that_is_ending_anyway_is_not_spared(m, state):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    if state == "deactivating":
+        m.miner(1)["ActiveState"] = "deactivating"
+    elif state == "queued":
+        m.miner(1)["Job"] = "8"  # a stop that somebody else has asked systemd for
+    else:
+        real = m.run
+
+        def ends_after_show(argv, **more):
+            done = real(argv, **more)
+            if argv[1] == "show" and m.pids.get(1):
+                m.populate(1)  # shown running, and gone when its cgroup is read
+            return done
+
+        m.run = ends_after_show
+    m.tick()  # the supply cannot be read
+    cards = m.controller.cards
+    assert cards[0].spared_at == m.now and cards[0].idle_since < m.now - 600
+    assert cards[1].spared_at == float("-inf") and cards[1].idle_since == m.now
+    assert m.controller.spared == {0}
+
+
+def test_a_unit_whose_job_systemd_does_not_say_is_stopped_and_not_spared(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    del m.miner(1)["Job"]
+    m.tick()
+    cards = m.controller.cards
+    assert m.calls == ["stop 0: no permit", "stop 1: no permit"]
+    assert cards[0].spared_at == m.now and cards[1].spared_at == float("-inf")
+    assert cards[1].idle_since == m.now
+
+
+def test_a_unit_that_systemd_does_not_show_is_no_run_to_spare(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    m.failing = {"show"}
+    m.tick()  # the supply cannot be read, and nobody says how the units are
+    cards = m.controller.cards
+    assert {cards[0].spared_at, cards[1].spared_at} == {float("-inf")}
+    assert cards[0].idle_since == m.now and m.controller.spared == set()
+
+
+def test_a_supply_a_little_above_its_limit_leaves_a_spared_stop_alone(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    m.stuck = {0, 2}
+    unread(m, 2, "right")
+    assert m.controller.spared == {0, 2}
+    m.base["left"] = 950  # 1270 W with the miner that has not gone yet: not far above
+    m.tick(4)
+    assert m.controller.spared == {0, 2} and m.controller.renew == set()
+
+
+def test_a_refused_retry_resets_only_the_spared_stops(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0, 1}
+    m.decide(cards=[0])  # card 1 is not to be mined on any more: no halt, no new wait
+    m.tick()
+    cards, idle = m.controller.cards, m.controller.cards[1].idle_since
+    assert m.calls == ["stop 1: no permit"] and idle < m.now - 600
+    unread(m, 1)
+    assert m.controller.spared == {0}
+    m.failing = {"stop"}
+    m.tick()
+    assert m.controller.spared == set()
+    assert cards[0].idle_since == m.now and cards[1].idle_since == idle
+
+
+def test_a_stop_for_which_the_tick_has_no_time_left_spares_no_card(m, monkeypatch):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    real = controller.live_claims
+    # After systemd has shown the units, the tick uses up its time for commands.
+    monkeypatch.setattr(controller, "live_claims", lambda *a: m.jump(10) or real(*a))
+    m.jump(3)
+    at = m.now
+    m.controller.tick()
+    cards = m.controller.cards
+    assert m.calls == [] and m.mined() == [0, 1] and m.controller.spared == set()
+    assert cards[0].idle_since == at and cards[0].spared_at == float("-inf")
+    monkeypatch.setattr(controller, "live_claims", real)
+    m.tick()
+    assert m.calls == ["stop 0: no permit", "stop 1: no permit"]
+    assert cards[0].idle_since == at and cards[0].spared_at == float("-inf")
+
+
+def test_a_retry_for_which_the_tick_has_no_time_left_ends_the_sparing(m, monkeypatch):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0, 1}
+    unread(m, 1)
+    cards, first = m.controller.cards, m.now
+    assert m.controller.spared == {0, 1}
+    m.calls.clear()
+    real = controller.live_claims
+    monkeypatch.setattr(controller, "live_claims", lambda *a: m.jump(10) or real(*a))
+    m.jump(3)
+    at = m.now
+    m.controller.tick()
+    assert m.calls == [] and m.controller.spared == set()
+    assert cards[0].idle_since == at and cards[0].spared_at == first
+
+
+def test_a_retry_that_systemd_refuses_ends_the_sparing(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0, 1}
+    unread(m, 1)
+    cards, first = m.controller.cards, m.now
+    assert m.controller.spared == {0, 1}
+    m.failing = {"stop"}
+    m.tick()
+    assert m.controller.spared == set() and cards[0].idle_since == m.now
+    assert cards[0].spared_at == first  # that one was a spared stop while it lasted
+
+
+def test_the_other_supply_within_ten_minutes(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    unread(m, 2)
+    m.tick(1 + READINGS)
+    assert m.mined() == [0, 1, 2, 3]
+    m.tick(20)
+    m.calls.clear()
+    unread(m, 1, "right")
+    assert m.calls == [f"stop {minor}: no permit" for minor in range(4)]
+    m.tick(READINGS + 3)
+    assert m.mined() == [] and m.status(0)["why"].startswith("unused for")
+
+
+def test_a_card_that_somebody_takes_in_the_tick_of_the_stop_is_not_spared(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    hold_file = m.host.hold(1, "sticky", "wolf")
+    m.tick()  # the supply cannot be read, and card 1 is used
+    assert m.controller.cards[0].spared_at == m.now
+    assert m.controller.cards[1].spared_at == float("-inf")
+    assert m.controller.spared == {0}  # until the next tick sees that it has ended
+    hold_file.unlink()
+    m.tick()
+    assert m.controller.spared == set()
+
+
+def test_a_miner_that_has_just_ended_by_itself_is_not_spared(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    m.ends(1, 1)
+    m.tick()
+    assert m.controller.cards[0].spared_at == m.now
+    assert m.controller.cards[1].spared_at == float("-inf")
+
+
+def test_an_overload_in_the_same_tick_leaves_none_of_its_cards_spared(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    m.sensor["left"] = {"status": 1}
+    m.tick()
+    m.base["right"] = 900  # 1500 W with its two miners: far above
+    m.tick(2)
+    assert [call[:6] for call in m.calls] == ["stop 0", "stop 1", "stop 2", "stop 3"]
+    cards = m.controller.cards
+    assert [cards[n].spared_at == m.now for n in range(4)] == [True, True, False, False]
+    assert cards[2].idle_since == m.now and cards[0].idle_since < m.now - 600
+
+
+def test_two_supplies_that_fail_together_are_one_time(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    m.sensor["right"] = {"status": 1}
+    unread(m, 3)
+    m.sensor.clear()
+    assert m.calls == [f"stop {minor}: no permit" for minor in range(4)]
+    m.tick(1 + READINGS)
+    assert m.mined() == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("later", [1, 2])
+def test_another_supply_that_fails_while_the_stop_is_under_way(m, later):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    m.stuck = {0}  # the miner of card 0 takes its time to end
+    m.sensor["left"] = {"status": 1}
+    m.tick(later)
+    m.sensor["right"] = {"status": 1}
+    m.tick(3 - later)  # left cannot be read: nobody has to wait ten minutes for that
+    assert [call[:6] for call in m.calls] == ["stop 0", "stop 1", "stop 2", "stop 3"]
+    assert m.mined() == [0] and m.controller.renew == set()
+    m.tick(later)  # nor can right, now
+    # The miners that this tick has found gone are not stopped by it any more.
+    assert m.controller.renew == {0}
+    since = m.controller.cards[0].idle_since
+    m.tick(5)  # the same goes on: the ten minutes count from when it came on top
+    assert m.mined() == [0] and m.controller.cards[0].idle_since == since
+    m.stuck = set()
+    m.sensor.clear()
+    m.tick(READINGS + 4)
+    assert m.mined() == [1, 2, 3] and m.status(0)["why"].startswith("unused for")
+
+
+def test_the_same_supply_that_fails_again_while_the_stop_is_under_way(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0}  # systemd has taken the order, the miner is slow to end
+    unread(m, 1)
+    assert m.controller.spared == {0, 1} and m.controller.renew == set()
+    m.tick(2)  # one good reading
+    assert m.controller.spared == {0}
+    assert m.controller.supplies[0].misses == 0 and m.controller.renew == set()
+    m.sensor["left"] = {"status": 1}
+    m.tick(2)
+    assert m.controller.renew == set()
+    m.tick()  # it begins once more
+    assert m.controller.renew == {0}
+    since = m.controller.cards[0].idle_since
+    assert since == m.now and m.controller.spared == set()
+    m.tick(4)
+    assert m.controller.cards[0].idle_since == since
+
+
+def test_a_controller_that_starts_again_spares_nobody(m):
+    m.supply("left", 1200, 0, 1)
+    warmed_up(m)
+    m.stuck = {0}
+    unread(m, 2)
+    assert m.controller.spared == {0} and m.controller.cards[0].spared_at > 0
+    m.stuck = set()
+    m.restart()
+    cards = m.controller.cards
+    assert m.controller.spared == set()
+    assert {card.spared_at for card in cards.values()} == {float("-inf")}
+    m.tick(READINGS + 2)
+    assert m.mined() == [] and m.status(0)["why"].startswith("unused for")
+
+
+def test_a_supply_far_above_its_limit_while_the_stop_is_under_way(m):
+    m.supply("left", 1200, 0, 1)
+    m.supply("right", 1200, 2, 3)
+    warmed_up(m)
+    m.stuck = {0, 2}
+    unread(m, 2, "right")
+    assert m.mined() == [0, 2] and m.controller.renew == set()
+    m.base["left"] = 1300  # 1620 W with the miner that has not gone yet
+    m.tick(2)
+    assert m.controller.renew == {0}  # the one on that supply
+    since = m.controller.cards[0].idle_since
+    m.tick(3)
+    assert m.controller.cards[0].idle_since == since
+    m.stuck, m.base["left"] = set(), 100
+    m.tick(READINGS + 4)
+    assert m.mined() == [1, 2, 3] and m.status(0)["why"].startswith("unused for")
 
 
 @pytest.mark.parametrize("folders", [0, 2])
@@ -4737,3 +5294,12 @@ def test_the_loop_keeps_its_pace_and_a_raising_tick_ends_it():
     with pytest.raises(RuntimeError):
         controller.loop(SimpleNamespace(tick=tick), lambda: next(times), slept.append)
     assert slept == [2.5, 0]
+
+
+def test_when_it_begins_that_a_supply_cannot_be_read():
+    supply = Supply("left", "", 1200, [])
+    begun = []
+    for good in (1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0):
+        supply.take(0, b"500000000") if good else supply.miss("no")
+        begun.append(supply.begins())
+    assert begun == [0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]

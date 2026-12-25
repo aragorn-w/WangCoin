@@ -3,6 +3,14 @@
 A deposit below the exchange's minimum is lost for good. Everything here is pure, in
 coins and seconds. A time far in the future means that the clock was set back since; it
 counts as long ago.
+
+A pool pays nothing below the payout threshold of an address. So a threshold that is
+too low for the exchange is no reason not to mine while the address has less than an
+eighth of it at the pool: a decision of the market job holds for up to three hours on
+an answer that may be half an hour old, so from an eighth of 1 coin the balance stays
+below 1 while the cards earn no more than 0.24 coins an hour (0.125 + 3.5 x 0.24 =
+0.965, which leaves room for the minutes that stopping the miners may take). Four cards
+earn about 0.2.
 """
 
 import math
@@ -105,6 +113,19 @@ def valid_address(address: str, prefix: str) -> bool:
     return check == 0x2BC830A3 and values[0] == 1 and not values[52] & 15
 
 
+def low_threshold(threshold: float, least: float, balance: float | None) -> str:
+    """What a threshold means for mining, by the balance of the address at the pool.
+
+    "fine": it is not below `least`. "early": it is, and the balance is less than an
+    eighth of it. "stop": else, also when the balance is not known (None).
+    """
+    if _at_least(threshold, least):
+        return "fine"
+    if balance is not None and round(threshold / 8 - balance, 10) > 0:  # not for a NaN
+        return "early"
+    return "stop"
+
+
 def checks(
     record: dict,
     network: str,
@@ -115,10 +136,12 @@ def checks(
     minimum_age: float,
     payout_fee: float | None,
     payouts_on: bool = True,
+    balance: float | None = None,
 ) -> list[str]:
     """Reasons not to mine. None = no usable answer.
 
-    `record` says what the owner's signed-in deposit page showed.
+    `record` says what the owner's signed-in deposit page showed. `balance` is what the
+    address has at the pool: see low_threshold().
     """
     reasons = [
         f"payout record: {name} is not {wanted!r}"
@@ -154,9 +177,10 @@ def checks(
         minimum = max(minimum, page["deposit_page_minimum"])
         least = max(1.5 * minimum, LEAST_THRESHOLD.get(network, 0))
         fees = (payout_fee or 0) + page["deposit_page_fee"]
-        if not _at_least(threshold, least):
+        low = low_threshold(threshold, least, balance)
+        if low == "stop":
             reasons.append(f"the payout threshold is {threshold:g}, below {least:g}")
-        elif not _at_least(threshold - fees, minimum):
+        elif low == "fine" and not _at_least(threshold - fees, minimum):
             reasons.append("after fees a payout is below the exchange's minimum")
     return reasons
 

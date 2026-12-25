@@ -10,6 +10,7 @@ from wangcoin.payout import (
     checks,
     first_payout,
     flush_ok,
+    low_threshold,
     may_mine,
     unconfirmed,
     valid_address,
@@ -451,6 +452,117 @@ def test_one_wrong_field_of_the_record_is_one_reason(field, value):
 def test_a_lowered_threshold_stops_mining_until_it_is_back():
     assert reasons(threshold=1.0)
     assert reasons(threshold=5.0) == []
+
+
+# --- a threshold below the least one, by the balance at the pool
+
+
+NAN, INF = float("nan"), float("inf")
+LOW = "the payout threshold is 1, below 5"
+
+
+@pytest.mark.parametrize(
+    ("balance", "low"),
+    [
+        (0.0, "early"),
+        (0.12499999, "early"),
+        (0.125, "stop"),  # an eighth of the threshold
+        (0.9, "stop"),
+        (1.0, "stop"),  # the threshold
+        (5.0, "stop"),  # the least one
+        (None, "stop"),
+        (NAN, "stop"),
+        (INF, "stop"),
+    ],
+)
+def test_a_low_threshold_lets_mine_below_an_eighth_of_it(balance, low):
+    assert low_threshold(1.0, 5.0, balance) == low
+
+
+@pytest.mark.parametrize("balance", [0.0, 0.25, 1.0, 5.0, 9.0, None, NAN, INF])
+def test_a_threshold_not_below_the_least_one_is_fine_whatever_the_balance(balance):
+    assert low_threshold(5.0, 5.0, balance) == "fine"
+    assert low_threshold(INF, 5.0, balance) == "fine"
+    assert low_threshold(5.55, 1.5 * 3.7, balance) == "fine"  # 5.550000000000001
+
+
+@pytest.mark.parametrize(
+    ("threshold", "low"),
+    [
+        (5.0, "fine"),
+        (4.99999999, "early"),
+        (1.0, "early"),
+        (0.0, "stop"),  # nothing is below an eighth of it
+        (-1.0, "stop"),
+        (NAN, "stop"),
+        (-INF, "stop"),
+    ],
+)
+def test_the_threshold_with_nothing_at_the_pool(threshold, low):
+    assert low_threshold(threshold, 5.0, 0.0) == low
+
+
+def test_an_eighth_in_floats_is_an_eighth():
+    assert low_threshold(1.1, 5.0, 0.018 + 0.1195) == "stop"  # 0.13749999999999998
+    assert low_threshold(1.1, 5.0, 0.13749999) == "early"
+
+
+@pytest.mark.parametrize(
+    ("balance", "found"),
+    [
+        (0.0, []),
+        (0.12499999, []),
+        (0.125, [LOW]),
+        (1.0, [LOW]),
+        (5.0, [LOW]),
+        (None, [LOW]),
+        (NAN, [LOW]),
+        (INF, [LOW]),
+    ],
+)
+def test_a_low_threshold_is_a_reason_from_an_eighth_of_it_on(balance, found):
+    assert reasons(threshold=1.0, balance=balance) == found
+
+
+@pytest.mark.parametrize("balance", [0.0, 0.25, 5.0, None, NAN, INF])
+def test_a_threshold_that_is_fine_is_judged_as_before(balance):
+    assert reasons(balance=balance) == []
+    after = "after fees a payout is below the exchange's minimum"
+    assert reasons(payout_fee=2.1, balance=balance) == [after]
+
+
+def test_fees_count_only_for_a_threshold_that_is_fine():
+    assert reasons(threshold=1.0, payout_fee=2.1, balance=0.0) == []
+    assert reasons(threshold=1.0, payout_fee=2.1, balance=0.25) == [LOW]
+
+
+def test_the_eighth_is_one_of_the_threshold_not_of_the_least_one():
+    record = RECORD | {"deposit_page_minimum": 4}  # the least threshold is 6
+    assert reasons(record, threshold=5.0, balance=0.62499999) == []
+    assert reasons(record, threshold=5.0, balance=0.625) == [
+        "the payout threshold is 5, below 6"
+    ]
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"threshold_age": DAY},
+        {"minimum": None},
+        {"minimum_age": 7 * DAY},
+        {"address_ok": False},
+        {"address_ok": None},
+        {"payout_fee": None},
+        {"payouts_on": False},
+    ],
+)
+def test_a_low_threshold_early_on_hides_no_other_reason(changed):
+    assert len(reasons(threshold=1.0, balance=0.0, **changed)) == 1
+
+
+def test_a_threshold_not_read_is_a_reason_whatever_the_balance():
+    (reason,) = reasons(threshold=None, balance=0.0)
+    assert reason == "the pool's payout threshold was not read for 24 hours"
 
 
 @pytest.mark.parametrize(

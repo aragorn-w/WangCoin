@@ -1,0 +1,64 @@
+{
+ "miners": 31000,
+ "workers": 102000,
+ "valid": 16000000,
+ "stale": 64000,
+ "invalid": 5500,
+ "hashrate": 4.1e+19,
+ "net_hashrate": 120000000000000000000,
+ "fee_type": "PPS+",
+ "fee": 0.03,
+ "minpay": 1.0,
+ "defpay": 1.0,
+ "maxpay": 100000.0,
+ "height": 160500,
+ "blocks_for_maturation": 100,
+ "block_time": 194,
+ "ticker": "prl",
+ "commission": {
+  "PPS+": 0.03,
+  "SOLO": 0.01
+ },
+ "modes": [
+  "pps",
+  "solo"
+ ],
+ "nh_force_solo": false,
+ "block_reward": 2075.25,
+ "dualmining": "",
+ "mergemining": "",
+ "geomining": "Global, North America",
+ "servers": [
+  {
+   "geo": "Global",
+   "urls": [
+    "prl.kryptex.network:7048"
+   ],
+   "ssl_urls": [
+    "prl.kryptex.network:8048"
+   ]
+  },
+  {
+   "geo": "North America",
+   "urls": [
+    "prl-us.kryptex.network:7048"
+   ],
+   "ssl_urls": [
+    "prl-us.kryptex.network:8048"
+   ]
+  }
+ ],
+ "directMining": true,
+ "name": "Pearl",
+ "algo": "PearlHash",
+ "difficulty": {
+  "custom": true,
+  "vardiff": false,
+  "default": 2097152,
+  "min": 2097152,
+  "max": 4294967296,
+  "hashes_per_diff": 4294967296,
+  "round_to_pow2": false
+ },
+ "estimated_profit_day": 9.25e-15
+}

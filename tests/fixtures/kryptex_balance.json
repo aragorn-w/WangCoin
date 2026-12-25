@@ -1,0 +1,11 @@
+{
+ "total": 0.62000003,
+ "unconfirmed": 0.41000002,
+ "confirmed": 0.21000001,
+ "threshold": 1.0,
+ "reached_pct": 21.0,
+ "last_active": 1797599998000,
+ "solo_effort": 0,
+ "maturation_time": 19400,
+ "banners": []
+}

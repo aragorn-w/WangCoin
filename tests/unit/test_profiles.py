@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from wangcoin import market
+
 REPOSITORY = Path(__file__).resolve().parents[2]
 MINERS = REPOSITORY / "local/miners"
 TEXTS = {file.stem: file.read_text() for file in REPOSITORY.glob("profiles/*.json")}
@@ -78,6 +80,14 @@ OPTIONS = {
 # were not used.
 ENDPOINTS = {
     "fake": {"fake": "one.one.one.one:443"},
+    "pearl-kryptex-krig": {
+        "kryptex": "prl-us.kryptex.network:8048",
+        "prl-devfee": "prl-devfee.kryptex.network:8048",
+    },
+    "pearl-kryptex-onezerominer": {
+        "kryptex": "prl-us.kryptex.network:8048",
+        "ozm-fee-hero": "hk.pearl.herominers.com:1200",
+    },
     "pearl-lucky-bzminer": {"luckypool": "pearl-us-west.luckypool.io:3360"},
     "pearl-lucky-krig": {
         "luckypool": "pearl-us-west.luckypool.io:3360",
@@ -116,6 +126,37 @@ def test_the_three_pearl_miners_are_there():
         assert (profile["coin"], profile["pool"]) == ("pearl", "luckypool")
         # none of these versions is known to mine Pearl after its FP8 fork
         assert profile["runs_after_fork"] is False
+
+
+# What a miner's profile for Kryptex has in place of LuckyPool's.
+AT_KRYPTEX = {
+    "krig": {
+        "--url": "stratum+ssl://prl-us.kryptex.network:8048",  # North America, TLS
+        "--user": "@ADDRESS@/@WORKER@",  # as this pool wants it
+    },
+    "onezerominer": {"--pool": "stratum+ssl://prl-us.kryptex.network:8048"},
+}
+
+
+@pytest.mark.parametrize("miner", sorted(AT_KRYPTEX))
+def test_a_miner_mines_at_kryptex_as_it_does_at_luckypool(miner):
+    """The same miner with the same options; only the pool and its login differ."""
+    lucky, kryptex = REAL[f"pearl-lucky-{miner}"], REAL[f"pearl-kryptex-{miner}"]
+    assert (kryptex["coin"], kryptex["pool"]) == ("pearl", "kryptex")
+    assert kryptex["runs_after_fork"] is False
+    argv = kryptex["miner"]["argv"]
+    assert options(argv) == options(lucky["miner"]["argv"]) | AT_KRYPTEX[miner]
+    assert argv[0] == lucky["miner"]["argv"][0]
+    for key in ("dir", "url", "archive", "sha256"):
+        assert kryptex["miner"][key] == lucky["miner"][key]
+    fees = lucky["endpoints"].keys() - {"luckypool"}
+    assert kryptex["endpoints"].keys() == fees | {"kryptex"}
+    for key in ("address_prefix", "exchange"):
+        assert kryptex[key] == lucky[key]
+
+
+def test_a_pool_the_market_job_can_read():
+    assert {profile["pool"] for profile in REAL.values()} == set(market.POOL_KEEPS_DAYS)
 
 
 @pytest.mark.parametrize("name", sorted(PROFILES))

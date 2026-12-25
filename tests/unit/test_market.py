@@ -22,7 +22,7 @@ from wangcoin.market import (
     score,
     work,
 )
-from wangcoin.payout import First
+from wangcoin.payout import FRESH_S, First
 from wangcoin.sources import Account, Missing, Payment, Pool, Worker
 
 HOUR, DAY = 3600, 86400
@@ -878,6 +878,23 @@ def test_a_fee_that_is_not_known_yet(known):
     assert [row["amount"] for row in w.memory["payouts"]] == [str(paid)]
 
 
+@pytest.mark.parametrize("pool", ["luckypool", "kryptex"])
+def test_a_fee_that_is_not_known_is_not_taken_from_another_pool(pool):
+    """Kryptex sends all of a payout: that says nothing of one that LuckyPool sent."""
+    w = World()
+    known = w.answers["pearl/pool"]
+    w.answers["pearl/pool"] = replace(known, payout_fee=None)
+    w.payments = [Payment("aa11", w.now, 6.0)]
+    w.run()
+    assert w.memory["sent"]["pearl"]["aa11"][3] is None
+    w.profiles = [KRIG | {"pool": pool}]  # the same address, perhaps at Kryptex
+    w.payments = []
+    w.answers["pearl/pool"] = replace(known, payout_fee=0.0)
+    w.wait(300)
+    fee = 0.0 if pool == "luckypool" else None
+    assert w.memory["sent"]["pearl"]["aa11"][3] == fee
+
+
 def test_a_coin_that_is_uninstalled_before_its_payout_arrives():
     w = World(OPAL, KRIG)
     w.credited, w.earning = 0.0, None
@@ -1710,9 +1727,9 @@ def test_newcomers_are_compared_with_zero_while_nothing_runs():
 # --- leaving a coin
 
 
-def leave(balance=4.0) -> World:
+def leave(balance=4.0, pearl=KRIG) -> World:
     """Pearl's bids collapse, opal runs, and `balance` is left at Pearl's pool."""
-    w = World(OPAL, KRIG)
+    w = World(OPAL, pearl)
     w.answers |= {"pearl/bid": 0.1, "pearl/second": 0.1}
     workers = {"w0": Worker(0.0, 1e18, w.now)}
     w.others["pearl"] = Account(5.0, balance, 0.0, 9, 0, workers, [])
@@ -2794,6 +2811,42 @@ def test_a_run_that_is_killed_while_it_writes(machine, web, monkeypatch, last):
     assert next(iter(machine.json("first.json").values()))["state"] == "normal"
 
 
+def test_a_rest_keeps_its_date_through_a_run_killed_between_its_files(
+    machine, web, monkeypatch
+):
+    """The next run changes the pool once more and keeps the date."""
+    for reader, name in [("kryptex", "pool"), ("kryptex_account", "account")]:
+        monkeypatch.setattr(sources, reader, lambda *a, name=name: web.ask(name, *a))
+    share = START - 2 * DAY
+    workers = {"w0": Worker(0.0, 1e18, share)}
+    web.answers["account"] = replace(LISTED, credited=4.0, workers=workers)
+    profile = "opt/wangcoin/profiles/pearl-krig/profile.json"
+    machine.write(profile, json.dumps(KX))  # without a rate: nothing is mined
+    machine.run()
+    dated = (share, share + 90 * DAY)
+    left = machine.json("leftovers.json")["pearl"]
+    assert (left["last_share"], left["expires"]) == dated
+    machine.write(profile, json.dumps(KRIG))  # the same address at LuckyPool
+    write = market._write
+
+    def dies(file, text):
+        if file.name == "memory.json":
+            raise KeyboardInterrupt
+        write(file, text)
+
+    monkeypatch.setattr(market, "_write", dies)
+    with pytest.raises(KeyboardInterrupt):
+        machine.run(300)
+    monkeypatch.setattr(market, "_write", write)
+    former = first_key(KX, ADDRESS)
+    assert list(machine.json("leftovers.json")) == [former]
+    assert machine.json("memory.json")["accounts"]["pearl"][0] == former
+    machine.run(300)
+    left = machine.json("leftovers.json")[former]
+    assert (left["last_share"], left["expires"]) == dated
+    assert left["text"] == POOL_CHANGED.format("kryptex")
+
+
 def test_the_benchmark_file(machine):
     machine.normal()
     block = {"profile": KRIG["name"], "cards": [3], "from": START, "to": START + DAY}
@@ -2837,3 +2890,463 @@ def test_no_word_about_the_address_in_the_log(machine, web, capfd):
     web.answers["address"] = False
     machine.run(HOUR)
     assert ADDRESS not in "".join(capfd.readouterr())
+
+
+# --- Kryptex, and one pool for each coin
+
+KX = KRIG | {"name": "pearl-kx", "pool": "kryptex"}
+LOW = "the payout threshold is 1, below 5"
+
+
+class AtKryptex(World):
+    """The pool has no counter of the hashes or the shares that it credits."""
+
+    def account(self):
+        account = super().account()
+        if account is None:
+            return None
+        workers = {n: replace(w, hashes=0.0) for n, w in account.workers.items()}
+        return replace(account, accepted=0, rejected=0, workers=workers)
+
+
+def at_kryptex(*profiles, normal=True) -> World:
+    """Pearl at Kryptex, where a new address has a payout threshold of 1 coin, and
+    nothing comes in unless a test says so."""
+    w = AtKryptex(*(profiles or (KX,)), normal=normal)
+    pool = w.answers["pearl/pool"]
+    w.answers["pearl/pool"] = replace(pool, fee=0.03, default_threshold=1.0)
+    w.threshold, w.credited, w.earning = 1.0, 0.0, None
+    return w
+
+
+def test_at_kryptex_the_last_block_is_the_pools_own():
+    """It does not say when the network found its last one."""
+    late = facts(pool=(replace(POOL, last_block=START - 7201), 0))
+    assert eligible(KRIG, late, START, True) == [
+        "the network has found no block for 2 hours"
+    ]
+    reasons = eligible(KX, late, START, True, rated=False)
+    assert reasons == ["the pool has found no block for 2 hours"]
+    in_time = facts(pool=(replace(POOL, last_block=START - 7200), 0))
+    assert eligible(KX, in_time, START, True, rated=False) == []
+
+
+def test_a_new_address_at_kryptex_mines_with_the_default_threshold_of_1():
+    w = at_kryptex(normal=False)
+    w.known = False
+    assert w.run()["profile"] == KX["name"]
+    assert w.pass_hours(2)["profile"] == KX["name"]
+    assert w.alerts == []
+
+
+def test_at_kryptex_no_credited_work_is_judged():
+    w = at_kryptex()
+    w.threshold = 5.0
+    w.run()
+    for _ in range(36):
+        assert w.pass_hours(1)["cards"] is None  # all of them
+    assert w.decision["profile"] == KX["name"]
+    assert market.work(KX, w.hours, w.memory["samples"]) == []
+    assert w.memory["trials"] == {}
+    assert w.alerts == []
+
+
+@pytest.mark.parametrize("where", ["credited", "pending"])
+def test_at_kryptex_a_threshold_of_1_is_tolerated_below_an_eighth_of_it(where):
+    w = at_kryptex(normal=False)
+    setattr(w, where, 0.12)
+    assert w.run()["profile"] == KX["name"]
+    setattr(w, where, 0.125)
+    assert w.wait(300)["profile"] is None
+    assert w.decision["why"] == LOW
+    assert w.alerts == [f"nothing is mined: {LOW}"]
+    w.threshold = 5.0  # raised on the pool's site
+    assert w.wait(300)["profile"] == KX["name"]
+    w.credited = 3.0
+    assert w.pass_hours(2)["profile"] == KX["name"]
+    assert len(w.alerts) == 1
+
+
+def test_at_kryptex_what_is_credited_and_pending_counts_together():
+    w = at_kryptex(normal=False)
+    w.credited = w.pending = 0.06
+    assert w.run()["profile"] == KX["name"]
+    w.credited = w.pending = 0.6 / 8  # 60% of an eighth of the threshold, each
+    assert w.wait(300)["profile"] is None
+    assert w.decision["why"] == LOW
+
+
+def test_at_kryptex_an_old_account_answer_tolerates_no_low_threshold():
+    w = at_kryptex()
+    w.pending = 0.1
+    assert w.run()["profile"] == KX["name"]
+    w.down = {"pearl/account"}
+    assert w.wait(FRESH_S)["profile"] == KX["name"]
+    assert w.wait(300)["profile"] is None
+    assert w.decision["why"] == LOW
+
+
+def test_at_kryptex_an_old_answer_about_a_new_address_tolerates_nothing():
+    w = at_kryptex(normal=False)
+    w.known = False
+    assert w.run()["profile"] == KX["name"]
+    w.down = {"pearl/account"}
+    assert w.wait(FRESH_S)["profile"] == KX["name"]
+    assert w.wait(300)["profile"] is None
+    assert w.decision["why"].startswith(LOW)
+
+
+def test_at_kryptex_an_old_pool_answer_alone_tolerates_a_new_address():
+    w = at_kryptex(normal=False)
+    w.known = False
+    assert w.run()["profile"] == KX["name"]
+    w.down = {"pearl/pool"}  # only the default threshold comes from it
+    assert w.wait(FRESH_S + 300)["profile"] == KX["name"]
+    assert w.now - w.read["pearl/pool"][1] > FRESH_S
+    assert w.read["pearl/account"] == (None, w.now)
+    assert w.alerts == []
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_at_luckypool_a_low_threshold_stops_however_little_is_there(known):
+    w = World(normal=known)
+    w.known, w.threshold, w.credited = known, 1.0, 0.0
+    w.answers["pearl/pool"] = replace(w.answers["pearl/pool"], default_threshold=1.0)
+    assert w.run()["profile"] is None
+    assert w.decision["why"] == LOW
+
+
+def pool_questions(profiles, records=None) -> list[tuple]:
+    records = {"pearl": RECORD} if records is None else records
+    asked = market.questions(profiles, records, blank(), FakeKraken(None))
+    return [(q.source, q.every, q.ask, q.args) for q in asked if q.site == "pool"]
+
+
+def other_questions(profiles) -> list[tuple]:
+    asked = market.questions(profiles, {"pearl": RECORD}, blank(), FakeKraken(None))
+    return [(q.site, q.source, q.every, q.args) for q in asked if q.site != "pool"]
+
+
+def test_at_luckypool_the_questions_are_what_they_were():
+    assert pool_questions([KRIG]) == [
+        ("pearl/pool", 0, sources.luckypool, ("pearl",)),
+        ("pearl/account", 0, sources.luckypool_account, ("pearl", ADDRESS)),
+        ("own", 0, sources.own_address, ("pearl",)),
+    ]
+
+
+def test_kryptex_is_asked_about_the_coin_by_its_ticker():
+    assert pool_questions([KX]) == [
+        ("pearl/pool", 0, sources.kryptex, ("prl",)),
+        ("pearl/account", 0, sources.kryptex_account, ("prl", ADDRESS)),
+        ("own", 0, sources.own_address, ("pearl", "kryptex")),
+    ]
+    assert other_questions([KX]) == other_questions([KRIG]) != []
+
+
+def test_kryptex_is_asked_about_no_account_without_an_address():
+    assert pool_questions([KX], {}) == [
+        ("pearl/pool", 0, sources.kryptex, ("prl",)),
+        ("own", 0, sources.own_address, ("pearl", "kryptex")),
+    ]
+
+
+def test_an_empty_pool_name_is_no_pool_name():
+    """As for the installer: profiles that name no pool do not name two."""
+    none = [
+        {"coin": "pearl"},
+        {"coin": "pearl", "pool": ""},
+        {"coin": "pearl", "pool": None},
+    ]
+    assert market.mixed(none) == set()
+    assert market.mixed([*none, KX]) == {"pearl"}
+    assert market.mixed([KRIG, KX, OPAL]) == {"pearl"}
+
+
+@pytest.mark.parametrize(
+    ("profiles", "args"),
+    [([KX, OPAL], ("pearl", "kryptex")), ([OPAL, KX], ("opal",))],
+)
+def test_two_coins_at_two_pools_have_one_own_question_of_the_first(profiles, args):
+    asked = market.questions(profiles, {"pearl": RECORD}, blank(), None)
+    own = [(q.site, q.every, q.ask, q.args) for q in asked if q.source == "own"]
+    assert own == [("pool", 0, sources.own_address, args)]
+
+
+def test_a_coin_that_kryptex_does_not_have():
+    opal = OPAL | {"pool": "kryptex"}
+    w = World(opal)
+    w.known = False  # nobody asks the pool about the account
+    assert w.run()["profile"] is None
+    assert w.decision["why"] == "this job cannot read the pool of opal-x"
+    assert len(w.alerts) == 1
+    asked = market.questions([opal], {"opal": RECORD}, blank(), None)
+    assert [q.source for q in asked if q.site == "pool"] == []
+
+
+TWO_POOLS = (
+    "the profiles of pearl name more than one pool; nothing of the coin is asked or "
+    "mined until they name one"
+)
+
+
+def test_a_coin_whose_profiles_name_two_pools_is_neither_asked_nor_mined():
+    memory = blank()
+    memory["sent"]["pearl"] = {"aa11": [NOON, 6.0, first_key(KRIG, ADDRESS), 0.0]}
+    assert market.awaited(memory, "pearl")
+    profiles, records = [KRIG, KX, OPAL], {"pearl": RECORD}
+    asked = market.questions(profiles, records, memory, FakeKraken(None))
+    assert [q.source for q in asked if q.source.startswith("pearl")] == []
+    assert {q.source.partition("/")[0] for q in asked} == {"rankings", "own", "opal"}
+    own = [(q.site, q.every, q.ask, q.args) for q in asked if q.source == "own"]
+    assert own == [("pool", 0, sources.own_address, ("opal",))]
+    w = World(KRIG, KX)
+    day = w.now
+    w.bench = [
+        {"profile": KRIG["name"], "cards": [2], "from": day, "to": day + DAY},
+        {"profile": KX["name"], "cards": [2], "from": day + DAY, "to": day + 2 * DAY},
+    ]
+    assert w.run()["profile"] is None
+    assert w.decision["why"] == "the profiles of pearl name more than one pool"
+    # by then the rankings would call pearl a newcomer
+    assert {w.wait(HOUR)["profile"] for _ in range(4 * 24)} == {None}
+    assert w.alerts == [TWO_POOLS]
+
+
+def test_of_a_coin_whose_profiles_name_two_pools_no_rest_is_told():
+    w = leave()
+    assert "set the payout threshold to 3.99" in one_day_later(w)["text"]
+    told = len(w.alerts)
+    w.profiles.append(KX)
+    w.wait(300)
+    assert w.alerts[told:] == [TWO_POOLS]
+
+
+@pytest.mark.parametrize("of", ["the coin", "a former address"])
+def test_no_alert_tells_a_rest_of_a_coin_whose_profiles_name_two_pools(of):
+    if of == "the coin":
+        w = leave(balance=2.0)
+        w.now = one_day_later(w)["last_share"] + 30 * DAY
+        key = "leftover pearl"
+    else:
+        w = World()
+        w.credited, w.pending, w.earning = 3.0, 1.0, None
+        w.run()
+        w.answers["pearl/record"] = RECORD | {"address": "prl1testaddressb"}
+        key = f"leftover {first_key(KRIG, ADDRESS)}"
+    w.wait(300)
+
+    def rests(keys):
+        return [name for name in keys if name.startswith("leftover")]
+
+    assert rests(alert["key"] for alert in w.decision["alerts"]) == [key]
+    w.profiles.append(KX)
+    w.wait(300)
+    assert rests(alert["key"] for alert in w.decision["alerts"]) == []
+    assert rests(w.memory["told"]) == []
+
+
+def test_a_rest_of_a_coin_whose_profiles_name_two_pools_keeps_no_offer():
+    w = leave()
+    assert "set the payout threshold to 3.99" in one_day_later(w)["text"]
+    w.profiles.append(KX)
+    w.wait(300)
+    left = w.memory["leftovers"]["pearl"]
+    assert left["flush"] is None
+    assert "set the payout threshold" not in left["text"]
+    assert left["balance"] == 4.0
+    assert left["text"] == "pearl: 4 coins are left at the pool"
+
+
+def test_a_second_pool_changes_nothing_that_is_known_of_the_coin():
+    w = World(KRIG, OPAL)
+    w.answers |= {"opal/bid": 1.0, "opal/second": 1.0}
+    w.credited, w.earning = 4.0, None
+    w.payments = [Payment("aa11", w.now, 6.0)]
+    assert w.run()["profile"] == KRIG["name"]
+    account = list(w.memory["accounts"]["pearl"])
+    w.profiles.append(KX)
+    w.rates[KX["name"]] = {"hs": HS}
+    assert w.pass_hours(2)["profile"] == OPAL["name"]
+    assert w.alerts == [TWO_POOLS]  # and none that the payout is not looked for
+    w.profiles.remove(KX)
+    w.answers["pearl/arrived"] = {"aa11": (6.0, "settled")}
+    w.wait(300)
+    assert w.memory["accounts"]["pearl"] == account
+    assert w.memory["leftovers"] == {}
+    assert [row["txid"] for row in w.memory["payouts"]] == ["aa11"]
+    assert len(w.alerts) == 1
+
+
+ADDRESS_CHANGED = (
+    "pearl: 4 coins were left at the pool when the address was changed; the pool pays "
+    "them to the former address, if at all"
+)
+POOL_CHANGED = (
+    "pearl: 4 coins were left at {} when the pool was changed; it pays them once its "
+    "payout threshold is reached, if at all"
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "pool", "address", "text"),
+    [
+        (KRIG, "kryptex", ADDRESS, POOL_CHANGED.format("luckypool")),
+        (KX, "luckypool", ADDRESS, POOL_CHANGED.format("kryptex")),
+        (KRIG, "luckypool", "prl1testaddressb", ADDRESS_CHANGED),
+        (KRIG, "kryptex", "prl1testaddressb", ADDRESS_CHANGED),
+    ],
+)
+def test_what_is_left_when_the_pool_or_the_address_changes(before, pool, address, text):
+    w = World(before)
+    w.credited, w.pending, w.earning = 3.0, 1.0, None
+    w.run()
+    w.profiles = [before | {"pool": pool}]
+    w.answers["pearl/record"] = w.answers["pearl/record"] | {"address": address}
+    w.wait(300)
+    ((name, left),) = w.memory["leftovers"].items()
+    assert name == first_key(before, ADDRESS)
+    assert left["text"] == text
+    assert (left["last_share"], left["expires"]) == (w.now, None)
+    assert w.alerts == [text]
+
+
+@pytest.mark.parametrize("before", [KX, KRIG])
+def test_a_rest_keeps_a_known_date_when_the_pool_changes(before):
+    w = leave(balance=2.0, pearl=before)
+    share = w.now
+    assert one_day_later(w)["last_share"] == share
+    w.profiles = [OPAL, KRIG if before is KX else KX]
+    w.wait(300)
+    left = w.memory["leftovers"][first_key(before, ADDRESS)]
+    dated = (share, share + 90 * DAY) if before is KX else (w.now, None)
+    assert (left["last_share"], left["expires"]) == dated
+
+
+def test_a_change_of_pool_made_twice_keeps_the_date_of_the_former_one():
+    """A run that died before memory.json makes it again, when the rest at the new
+    pool is listed under the coin's name already."""
+    w = leave(balance=2.0, pearl=KX)
+    share = w.now
+    one_day_later(w)
+    accounts = json.loads(json.dumps(w.memory["accounts"]))
+    w.profiles = [OPAL, KRIG]
+    w.wait(300)
+    former = first_key(KX, ADDRESS)
+    assert w.memory["leftovers"].keys() == {former, "pearl"}
+    assert w.memory["leftovers"]["pearl"]["expires"] is None
+    w.memory["accounts"] = accounts  # as memory.json had them
+    w.wait(300)
+    left = w.memory["leftovers"][former]
+    assert (left["last_share"], left["expires"]) == (share, share + 90 * DAY)
+
+
+def test_a_rest_at_a_pool_that_is_the_coins_again_is_no_former_one():
+    """So its date cannot count the next time the coin leaves that pool."""
+
+    def former(w) -> set[str]:
+        return {name for name in w.memory["leftovers"] if "/" in name}
+
+    w = leave(balance=2.0, pearl=KX)
+    one_day_later(w)
+    at_kryptex, at_luckypool = first_key(KX, ADDRESS), first_key(KRIG, ADDRESS)
+    w.profiles = [OPAL, KRIG]
+    w.wait(300)
+    assert former(w) == {at_kryptex}
+    w.profiles = [OPAL, KX]
+    w.wait(300)
+    assert former(w) == {at_luckypool}
+    w.profiles = [OPAL, KRIG]
+    w.wait(300)
+    assert former(w) == {at_kryptex}
+
+
+def test_kryptex_keeps_a_rest_for_90_days_after_its_last_share():
+    w = leave(balance=2.0, pearl=KX)
+    share = w.now
+    left = one_day_later(w)
+    assert (left["last_share"], left["expires"]) == (share, share + 90 * DAY)
+    change(w, workers={})  # it lists the workers of the last 24 hours only
+    w.pass_hours(2)
+    assert w.memory["leftovers"]["pearl"]["expires"] == share + 90 * DAY
+    assert not [text for text in w.alerts if "left" in text]
+    w.now = share + 76 * DAY + 1
+    w.run()
+    assert w.alerts[-1] == (
+        "pearl: coins are left at the pool without a share for a long time; it keeps "
+        "them for 90 days"
+    )
+
+
+UNKNOWN_SHARE = (
+    "pearl: coins are left at the pool, and when it had its last share is not known; "
+    "it keeps them for 90 days"
+)
+
+
+@pytest.mark.parametrize("pearl", [KX, KRIG])
+def test_a_rest_first_seen_without_a_worker(pearl):
+    w = leave(balance=2.0, pearl=pearl)
+    change(w, workers={})
+    w.wait(300)
+    left = w.memory["leftovers"]["pearl"]
+    assert (left["last_share"], left["expires"]) == (w.now, None)
+    alerts = [UNKNOWN_SHARE] if pearl is KX else []  # at once at Kryptex
+    assert w.alerts == alerts
+    w.wait(300)
+    assert w.memory["leftovers"]["pearl"]["expires"] is None
+    assert ("leftover pearl" in w.memory["told"]) is (pearl is KX)
+    assert w.alerts == alerts
+
+
+def test_kryptex_dates_a_rest_once_it_lists_a_share():
+    w = leave(balance=2.0, pearl=KX)
+    change(w, workers={})
+    w.pass_hours(1)
+    share = w.now + 60  # a share after the rest was first seen
+    change(w, workers={"w0": Worker(0.0, 1e18, share)})
+    w.wait(300)
+    assert w.memory["leftovers"]["pearl"]["expires"] == share + 90 * DAY
+    assert "leftover pearl" not in w.memory["told"]
+    assert w.alerts == [UNKNOWN_SHARE]
+
+
+NO_SHARE = {"w0": Worker(0.0, 1e18, 0.0)}  # a worker listed without its last share
+
+
+def test_kryptex_counts_no_worker_without_a_share():
+    w = leave(balance=2.0, pearl=KX)
+    change(w, workers=NO_SHARE)
+    w.wait(300)
+    left = w.memory["leftovers"]["pearl"]
+    assert (left["last_share"], left["expires"]) == (w.now, None)
+    assert w.alerts == [UNKNOWN_SHARE]
+    w.wait(300)
+    assert w.memory["leftovers"]["pearl"]["expires"] is None
+    assert "leftover pearl" in w.memory["told"]
+    assert w.alerts == [UNKNOWN_SHARE]
+
+
+def test_at_luckypool_a_worker_without_a_share_keeps_a_rest_unlisted():
+    w = leave(balance=2.0)
+    change(w, workers=NO_SHARE)
+    one_day_later(w)
+    w.now += 31 * DAY
+    w.run()
+    assert w.memory["leftovers"] == {}  # as it was: such a worker counts as a share now
+    assert not [text for text in w.alerts if "left" in text]
+
+
+@pytest.mark.parametrize("pearl", [KX, KRIG])
+def test_a_share_from_before_a_rest_was_first_seen(pearl):
+    w = leave(balance=2.0, pearl=pearl)
+    change(w, workers={})
+    w.pass_hours(1)
+    seen, share = w.now, w.now - HOUR
+    change(w, workers={"w0": Worker(0.0, 1e18, share)})
+    w.wait(300)
+    left = w.memory["leftovers"]["pearl"]
+    # At LuckyPool as it was: the time when the rest was first seen stays.
+    dated = (share, share + 90 * DAY) if pearl is KX else (seen, None)
+    assert (left["last_share"], left["expires"]) == dated
+    assert w.alerts == ([UNKNOWN_SHARE] if pearl is KX else [])

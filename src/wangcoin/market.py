@@ -31,6 +31,7 @@ from wangcoin.kraken import Kraken  # noqa: E402
 from wangcoin.payout import (  # noqa: E402
     ARRIVED,
     DUST,
+    FRESH_S,
     First,
     checks,
     first_payout,
@@ -59,7 +60,8 @@ TRIAL_S = 3000  # of mining: an hour, less the minutes until its first run
 MARK_S = 420  # a run every 5 minutes comes so soon after a whole hour
 WAITS_H = (1, 2, 4, 8, 12)  # before a trial, by the number of failed ones
 STARVED_H = 6  # so many starved hours in a row do not count
-POOL_KEEPS_DAYS = {"luckypool": None}  # a balance without new shares; None: not known
+# A balance without new shares; None: not known.
+POOL_KEEPS_DAYS = {"luckypool": None, "kryptex": 90}
 FORKING = {"pearl"}  # coins with a fork ahead that somebody can be asked about
 OF_ACCOUNT = {"credited", "pending", "accepted", "rejected", "hashes"}  # in samples
 NEVER = (None, math.inf)
@@ -95,13 +97,23 @@ def pick(
     return best if better and abs(now - since) >= DAY else current
 
 
+def mixed(profiles: list[dict]) -> set[str]:
+    """The coins whose profiles name more than one pool: this job knows a coin at one."""
+    pools = {}
+    for profile in profiles:
+        pools.setdefault(profile["coin"], set()).add(profile.get("pool") or None)
+    return {coin for coin, names in pools.items() if len(names) > 1}
+
+
 def payout_reasons(profile: dict, facts: dict) -> list[str]:
     """Why a payout might be lost."""
 
     def fact(source: str):
         return facts.get(f"{profile['coin']}/{source}", NEVER)
 
-    if profile["pool"] not in POOL_KEEPS_DAYS:
+    pool_name = profile["pool"]
+    unknown = pool_name == "kryptex" and profile["coin"] not in sources.KRYPTEX_TICKERS
+    if pool_name not in POOL_KEEPS_DAYS or unknown:
         return [f"this job cannot read the pool of {profile['name']}"]
     record, first = fact("record")[0], fact("first")[0]
     if not record:
@@ -109,9 +121,14 @@ def payout_reasons(profile: dict, facts: dict) -> list[str]:
     if not facts["key"][0]:
         return ["there is no usable key for reading Kraken's deposits"]
     (account, age), (pool, pool_age) = fact("account"), fact("pool")
+    # A threshold that is too low may wait while the balance is small only at a pool
+    # that lets it be raised after a share alone, and while the pool's answer is fresh.
+    tolerant = age <= FRESH_S and pool_name == "kryptex"
     threshold = account and account.threshold
+    balance = account.credited + account.pending if account and tolerant else None
     if not account and pool and not first.seen:  # a new address
         threshold, age = pool.default_threshold, max(age, pool_age)
+        balance = 0.0 if tolerant else None
     address, address_age = fact("address")
     reasons = checks(
         record,
@@ -123,6 +140,7 @@ def payout_reasons(profile: dict, facts: dict) -> list[str]:
         fact("minimum")[1],
         pool and pool.payout_fee,
         not account or account.payouts_on,
+        balance=balance,
     )
     normal = fact("normal")[0]  # known after a balance was left at the pool
     if normal and threshold is not None and threshold < normal:
@@ -157,6 +175,8 @@ def eligible(
             reasons.append(text if age > DAY else Known(text))
         return age > limit
 
+    if profile["coin"] in mixed(facts["profiles"][0]):  # it has an alert of its own
+        return [Known(f"the profiles of {profile['coin']} name more than one pool")]
     reasons = payout_reasons(profile, facts)
     (price, price_age), (pool, pool_age) = fact("price"), fact("pool")
     (sells, sells_age), (depth, depth_age) = fact("sells"), fact("depth")
@@ -176,7 +196,9 @@ def eligible(
     if not old(pool_age, CHAIN_S, "how the chain is doing"):
         usual = fact("block_time")[0] or pool.block_time
         if now - pool_age - pool.last_block > 2 * HOUR:
-            reasons.append("the network has found no block for 2 hours")
+            # Kryptex tells of its own blocks only, not of the network's last one.
+            who = "the pool" if profile["pool"] == "kryptex" else "the network"
+            reasons.append(f"{who} has found no block for 2 hours")
         if pool.block_time > 2 * usual:
             reasons.append("the network's blocks take more than twice as long as usual")
         fork = fact("fork")[0]
@@ -241,6 +263,8 @@ def of_present_cards(hours: list[dict], uuids: dict[int, str | None]) -> list[di
 
 def work(profile: dict, hours: list[dict], samples: list[dict]) -> list[Work]:
     """The hours that count and in which nothing but this profile ran, newest first."""
+    if profile.get("pool") == "kryptex":  # it has no counter of credited work
+        return []
     marks = {}  # the first sample of each hour of the clock
     for sample in samples:
         if sample["time"] % HOUR <= MARK_S:
@@ -347,7 +371,11 @@ class Market:
     def __init__(self, facts: dict, memory: dict, now: float):
         self.facts, self.memory, self.now = dict(facts), memory, now
         self.profiles = {p["name"]: p for p in facts["profiles"][0]}
-        self.coins = {p["coin"]: p for p in self.profiles.values()}
+        # Nothing of a coin whose profiles name two pools is asked or mined.
+        self.mixed = mixed(facts["profiles"][0])
+        self.coins = {
+            p["coin"]: p for p in self.profiles.values() if p["coin"] not in self.mixed
+        }
         self.cards = facts["cards"][0]
         self.wrong: dict[str, str] = {}  # what is wrong now: topic -> text
         memory["trials"] = self.trials = {
@@ -406,7 +434,12 @@ class Market:
     def decide(self) -> dict:
         for coin in self.coins:
             self.look_at_coin(coin)
-        for coin in self.memory["sent"].keys() - self.coins.keys():
+        for coin in self.mixed:
+            self.wrong[f"pools {coin}"] = (
+                f"the profiles of {coin} name more than one pool; nothing of the coin "
+                "is asked or mined until they name one"
+            )
+        for coin in self.memory["sent"].keys() - self.coins.keys() - self.mixed:
             if awaited(self.memory, coin):
                 self.wrong[f"uninstalled {coin}"] = (
                     f"{coin}: a payout has not arrived yet, and nobody looks for it "
@@ -484,19 +517,33 @@ class Market:
         memory = self.memory
         former, _, balance = memory["accounts"][coin]
         if balance > DUST:
-            text = f"{coin}: {balance:g} coins were left at the pool"
+            text = (
+                f"{coin}: {balance:g} coins were left at the pool when the address was "
+                "changed; the pool pays them to the former address, if at all"
+            )
+            _, pool, digest = former.split("/")
+            if digest == key.split("/")[2]:  # the same address at another pool
+                text = (
+                    f"{coin}: {balance:g} coins were left at {pool} when the pool was "
+                    "changed; it pays them once its payout threshold is reached, if "
+                    "at all"
+                )
+            # A run that died before memory.json has moved the entry already, and
+            # may have listed what is at the new pool under the coin's name.
+            old = memory["leftovers"].get(former) or memory["leftovers"].get(coin, {})
+            dated = old.get("expires") is not None  # a date that is known stays
             memory["leftovers"][former] = {
                 "balance": balance,
-                "last_share": self.now,
-                "expires": None,
+                "last_share": old["last_share"] if dated else self.now,
+                "expires": old["expires"] if dated else None,
                 "normal": None,
                 "flush": None,
                 "offered": 0,
-                "text": f"{text} when the address was changed; the pool pays them to "
-                "the former address, if at all",
+                "text": text,
             }
         memory["accounts"][coin] = [key, self.now, 0.0]
         memory["leftovers"].pop(coin, None)
+        memory["leftovers"].pop(key, None)  # it is the coin's own again
         ours = {name for name, p in self.profiles.items() if p["coin"] == coin}
         if memory["running"]["profile"] in ours:
             memory["running"] = dict(NOBODY)
@@ -525,7 +572,8 @@ class Market:
         for payment in account.payments if account else ():
             sent.setdefault(payment.txid, [payment.ts, payment.amount, key, None])
         for payout in sent.values():
-            if payout[3] is None:
+            # What this pool takes says nothing about a payout that another one sent.
+            if payout[3] is None and payout[2].split("/")[1] == key.split("/")[1]:
                 payout[3] = fees
         arrived = self.fact(coin, "arrived")[0] or {}
         bid, bid_age = self.fact(coin, "bid")
@@ -904,9 +952,10 @@ class Market:
             sites = list(sites.values())
             # A site that does not know our coin cannot say what is better.
             ours = [site.get(coin, math.inf) if coin else 0 for site in sites]
+            installed = self.coins.keys() | self.mixed
             better = [
                 name
-                for name in set.intersection(*map(set, sites)) - self.coins.keys()
+                for name in set.intersection(*map(set, sites)) - installed
                 if all(
                     site[name] > 0 and site[name] >= SWITCH * own
                     for site, own in zip(sites, ours, strict=True)
@@ -927,14 +976,26 @@ class Market:
         """Lists what is left at the pool of a coin that is not mined any more, and says
         when its owner may collect it by hand."""
         kept = self.memory["leftovers"]
-        for name in kept.keys() - self.coins.keys():  # those of former addresses
-            self.wrong[f"leftover {name}"] = kept[name]["text"]
+        for name in kept.keys() - self.coins.keys():  # of former addresses
+            if name in self.mixed:  # nobody checks an offer for it any more
+                text = f"{name}: {kept[name]['balance']:g} coins are left at the pool"
+                kept[name] |= {"flush": None, "text": text}
+            elif not self.of_mixed(f"leftover {name}"):
+                self.wrong[f"leftover {name}"] = kept[name]["text"]
         for coin, profile in self.coins.items():
             account, old = self.fact(coin, "account")[0], kept.get(coin, {})
             if not account or (coin == running and not old):
                 continue
+            days = POOL_KEEPS_DAYS.get(profile["pool"])
             shares = [worker.last_share for worker in account.workers.values()]
-            last = max([*shares, old.get("last_share", 0)]) or self.now
+            before = old.get("last_share", 0)
+            if days:
+                # A worker may be listed without a share, and a rest without a date
+                # has only the time when it was first seen.
+                shares = [share for share in shares if share]
+                if shares and old.get("expires") is None:
+                    before = 0
+            last = max([*shares, before]) or self.now
             if not old and shares and abs(self.now - last) < DAY:
                 continue
             balance = account.credited + account.pending
@@ -949,7 +1010,9 @@ class Market:
                     kept.pop(coin, None)
                     continue
             flush = None if coin == running else self.flush(coin, profile)
-            days = POOL_KEEPS_DAYS.get(profile["pool"])
+            # A pool may list only the workers of the last day: a rest first seen
+            # without one has a last share of an unknown time.
+            known = any(shares) or old.get("expires") is not None
             text = f"{coin}: {balance:g} coins are left at the pool"
             if account.threshold < normal:
                 text += (
@@ -965,13 +1028,18 @@ class Market:
             kept[coin] = {
                 "balance": balance,
                 "last_share": last,
-                "expires": last + days * DAY if days else None,
+                "expires": last + days * DAY if days and known else None,
                 "normal": normal,
                 "flush": flush,
                 "offered": flush["until"] if flush else offered,
                 "text": text,
             }
-            if abs(self.now - last) >= (days - 14 if days else 30) * DAY:
+            if days and not known:
+                self.wrong[f"leftover {coin}"] = (
+                    f"{coin}: coins are left at the pool, and when it had its last "
+                    f"share is not known; it keeps them for {days} days"
+                )
+            elif abs(self.now - last) >= (days - 14 if days else 30) * DAY:
                 keeps = f"{days} days" if days else "a time it does not name"
                 self.wrong[f"leftover {coin}"] = (
                     f"{coin}: coins are left at the pool without a share for a long "
@@ -1001,6 +1069,12 @@ class Market:
 
     # Alerts
 
+    def of_mixed(self, key: str) -> bool:
+        """Whether an alert tells what is left of a coin whose profiles name two pools.
+        The rest of a former address or pool has a name of the form coin/pool/digest."""
+        kind, _, name = key.partition(" ")
+        return kind == "leftover" and name.partition("/")[0] in self.mixed
+
     def tell(self, key: str, text: str) -> None:
         self.memory["alerts"].append({"key": key, "text": text, "at": self.now})
 
@@ -1016,7 +1090,7 @@ class Market:
         self.memory["alerts"] = [
             alert
             for alert in self.memory["alerts"]
-            if abs(self.now - alert["at"]) < DAY / 2
+            if abs(self.now - alert["at"]) < DAY / 2 and not self.of_mixed(alert["key"])
         ]
 
 
@@ -1039,6 +1113,8 @@ class Question:
 def questions(profiles, records, memory, kraken: Kraken | None) -> list[Question]:
     found = [Question("rankings", "rankings", DAY, sources.rankings, ())]
     coins = {profile["coin"]: profile for profile in profiles}
+    for coin in mixed(profiles):  # nothing of it is asked
+        del coins[coin]
     for coin, profile in coins.items():
         market, address = profile["exchange"], records.get(coin, {}).get("address")
         asset, pair = market["asset"], market["pair"]
@@ -1054,6 +1130,14 @@ def questions(profiles, records, memory, kraken: Kraken | None) -> list[Question
                 add("pool", "account", 0, sources.luckypool_account, coin, address)
             if not any(question.source == "own" for question in found):
                 found.append(Question("pool", "own", 0, sources.own_address, (coin,)))
+        elif profile["pool"] == "kryptex" and coin in sources.KRYPTEX_TICKERS:
+            ticker = sources.KRYPTEX_TICKERS[coin]
+            add("pool", "pool", 0, sources.kryptex, ticker)
+            if address:
+                add("pool", "account", 0, sources.kryptex_account, ticker, address)
+            if not any(question.source == "own" for question in found):
+                own = (coin, "kryptex")
+                found.append(Question("pool", "own", 0, sources.own_address, own))
         add("kraken", "bid", 0, sources.kraken_bid, pair)
         add("kraken", "sells", HOUR, sources.kraken_can_sell, pair, asset)
         add("kraken", "depth", HOUR, sources.kraken_depth_usd, pair, NEAR)

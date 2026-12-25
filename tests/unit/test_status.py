@@ -273,7 +273,7 @@ def leftover(**more) -> str:
 
 
 def test_leftover_expiry():
-    silent = "pearl: 1.2 left; it does not say how long it keeps them"
+    silent = "pearl: 1.2 left; how long it keeps them is not known"
     assert leftover() == silent
     assert leftover(expires=NOW + 5 * HOUR).endswith("; it keeps them for 5 more h")
     assert leftover(expires=NOW - 1).endswith("; its time for them is over")
@@ -613,7 +613,7 @@ def test_first_payout_and_leftovers(files):
     assert data["leftovers"]["pearl"]["text"] == "pearl: 1"
     text = status.render(data)
     assert "first payout of pearl at luckypool: waiting since 24 h ago, " in text
-    assert "\npearl: 1; it does not say" in text
+    assert "\npearl: 1; how long it keeps them is not known" in text
 
 
 def test_leftover_may_be_collected_only_while_the_check_is_fresh(files):
@@ -632,7 +632,7 @@ def test_leftover_may_be_collected_only_while_the_check_is_fresh(files):
 
     entry, rendered = shown(NOW + 400)
     assert entry["flush"]["threshold"] == 1.19
-    assert f"\n{text} (this holds for 6 more min); it does not say" in rendered
+    assert f"\n{text} (this holds for 6 more min); how long it keeps" in rendered
     for until in (NOW, NOW - DAY, NOW + 601):  # the last: the clock was set back
         entry, rendered = shown(until)
         assert entry["flush"] is None

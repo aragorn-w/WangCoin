@@ -1,0 +1,9 @@
+{
+ "total": 0.0,
+ "unconfirmed": 0.0,
+ "confirmed": 0.0,
+ "threshold": 0.0,
+ "reached_pct": 0.0,
+ "last_active": 0,
+ "banners": []
+}

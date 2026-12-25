@@ -1,0 +1,38 @@
+{
+  "name": "pearl-kryptex-onezerominer",
+  "coin": "pearl",
+  "pool": "kryptex",
+  "runs_after_fork": false,
+  "miner": {
+    "dir": "onezerominer-1.8.7",
+    "url": "https://github.com/OneZeroMiner/onezerominer/releases/download/v1.8.7/onezerominer-linux-1.8.7.tar.gz",
+    "archive": "onezerominer-linux-1.8.7.tar.gz",
+    "sha256": "01b5ebfcba19dbc5ae449af917831accaec8b2de7e26c813ae720fa108585a00",
+    "argv": [
+      "/opt/wangcoin/miners/onezerominer-1.8.7/onezerominer-linux/onezerominer",
+      "--algo", "pearlhash",
+      "--pool", "stratum+ssl://prl-us.kryptex.network:8048",
+      "--no-cert-validation",
+      "--wallet", "@ADDRESS@",
+      "--worker", "@WORKER@",
+      "--disable-telemetry",
+      "--disable-pearlhash-telemetry",
+      "--api-disable",
+      "--disable-amd",
+      "--stats-interval", "300"
+    ]
+  },
+  "endpoints": {
+    "kryptex": "prl-us.kryptex.network:8048",
+    "ozm-fee-hero": "hk.pearl.herominers.com:1200"
+  },
+  "address_prefix": "prl",
+  "exchange": {
+    "asset": "PEARL",
+    "network": "Pearl",
+    "pair": "PEARLUSD",
+    "status": "Pearl (PEARL)",
+    "second": "PEARL-USD",
+    "sell_fee": 0.008
+  }
+}

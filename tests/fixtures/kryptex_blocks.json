@@ -1,0 +1,72 @@
+{
+ "count": 100,
+ "next": "http://prl-api.kryptex.host/api/v1/pool/blocks?page=2",
+ "previous": null,
+ "results": [
+  {
+   "date": "1797600000",
+   "height": 160499,
+   "hash": "1111111111111111111111111111111111111111111111111111111111111111",
+   "miner": "prl1kxminer5",
+   "worker": "rig1",
+   "miner_effort": 31.5,
+   "reward": "2075.2500000000000000000",
+   "confirmed": false,
+   "scheme": "pps",
+   "kind": "BLOCK",
+   "anonymous": false
+  },
+  {
+   "date": "1797599790",
+   "height": 160498,
+   "hash": "2222222222222222222222222222222222222222222222222222222222222222",
+   "miner": "prl1kxminer2",
+   "worker": "rig2",
+   "miner_effort": 120.25,
+   "reward": "2075.2600000000000000000",
+   "confirmed": false,
+   "scheme": "pps",
+   "kind": "BLOCK",
+   "anonymous": false
+  },
+  {
+   "date": "1797599385",
+   "height": 160496,
+   "hash": "3333333333333333333333333333333333333333333333333333333333333333",
+   "miner": "prl1kxminer4",
+   "worker": "rig3",
+   "miner_effort": 240.75,
+   "reward": "2075.2700000000000000000",
+   "confirmed": false,
+   "scheme": "pps",
+   "kind": "BLOCK",
+   "anonymous": false
+  },
+  {
+   "date": "1797598772",
+   "height": 160493,
+   "hash": "4444444444444444444444444444444444444444444444444444444444444444",
+   "miner": "prl1kxminer3",
+   "worker": "rig4",
+   "miner_effort": 70.5,
+   "reward": "2075.2800000000000000000",
+   "confirmed": false,
+   "scheme": "pps",
+   "kind": "BLOCK",
+   "anonymous": false
+  },
+  {
+   "date": "1797598360",
+   "height": 160491,
+   "hash": "5555555555555555555555555555555555555555555555555555555555555555",
+   "miner": "prl1kxminer1",
+   "worker": "rig5",
+   "miner_effort": 150.125,
+   "reward": "2075.2900000000000000000",
+   "confirmed": false,
+   "scheme": "pps",
+   "kind": "BLOCK",
+   "anonymous": false
+  }
+ ]
+}

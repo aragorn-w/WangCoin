@@ -270,11 +270,13 @@ class Installer:
         self.opt, self.staging = root / OPT, root / f"{OPT}.staging"
         self.etc = root / "etc/wangcoin"
         # Filled by plan(): path below the root -> content and mode; folder in miners/
-        # -> archive, sha256 and profile; profile -> its program; name -> host and port.
+        # -> archive, sha256 and profile; profile -> its program; name -> host and port;
+        # coin -> its pool.
         self.files: dict[str, tuple[bytes, int]] = {}
         self.miners: dict[str, tuple[str, str, str]] = {}
         self.programs: dict[str, PurePosixPath] = {}
         self.endpoints: dict[str, tuple[str, int]] = {}
+        self.pools: dict[str, str | None] = {}
 
     def usable(self) -> bool:
         """Whether the files are there that host.json names and `uninstall` needs. The
@@ -416,6 +418,19 @@ class Installer:
         address = ""
         if coin := profile["coin"]:
             match(NAME, coin, "its coin")
+            # What the market job knows of a coin, it knows of one pool.
+            pool = profile.get("pool")
+            if pool == "":  # names no pool, as no key or null does
+                pool = None
+            if (other := self.pools.setdefault(coin, pool)) != pool:
+                this = "it names no pool" if pool is None else f"its pool is {pool}"
+                that = f"mines {coin} at {other}"
+                if other is None:
+                    that = f"of {coin} names no pool"
+                raise Refused(
+                    f"{this}, and another profile {that}: all profiles of a coin must "
+                    "name one pool"
+                )
             path = f"etc/wangcoin/payout/{coin}.json"
             if path not in self.files:
                 record = (self.local / f"payout/{coin}.json").read_text()

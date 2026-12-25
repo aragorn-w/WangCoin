@@ -1058,6 +1058,72 @@ def test_two_profiles_can_share_a_miner(site):
     refuses(site.installer().update, "miner-1.0")
 
 
+def change(site, name, **changes):
+    file = site.repo / f"profiles/{name}.json"
+    file.write_text(json.dumps(json.loads(file.read_text()) | changes))
+
+
+def test_all_profiles_of_a_coin_must_name_one_pool(site, action):
+    """The market job knows one pool's threshold, balance and payouts of a coin."""
+    site.real_profile("a")
+    site.real_profile("b")
+    change(site, "a", pool="one")
+    change(site, "b", pool="two")
+    site.save_host(profiles=["fake", "a", "b"])
+    before = site.tree()
+    refuses(
+        action,
+        "profile b: its pool is two, and another profile mines coin at one: all "
+        "profiles of a coin must name one pool",
+    )
+    assert site.tree() == before
+    assert site.called("gcc") == []  # nothing was built
+    change(site, "a", pool="two")
+    action()
+    assert site.installer().check() == []
+
+
+@pytest.mark.parametrize("none", [{}, {"pool": ""}], ids=["left out", "empty"])
+@pytest.mark.parametrize(
+    ("named", "why"),
+    [
+        ("a", "it names no pool, and another profile mines coin at two"),
+        ("b", "its pool is two, and another profile of coin names no pool"),
+    ],
+)
+def test_a_profile_without_a_pool_beside_one_with_a_pool(site, named, why, none):
+    """Either one may be the first. An empty name is no name."""
+    site.real_profile("a")
+    site.real_profile("b")
+    change(site, "b" if named == "a" else "a", **none)
+    change(site, named, pool="two")
+    site.save_host(profiles=["fake", "a", "b"])
+    why = f"profile b: {why}: all profiles of a coin must name one pool"
+    refuses(site.installer().install, why)
+
+
+@pytest.mark.parametrize("empty", ["a", "b"])
+def test_an_empty_pool_name_beside_none_is_one_pool(site, empty):
+    """Either one may be the first."""
+    site.real_profile("a")
+    site.real_profile("b")
+    change(site, empty, pool="")
+    site.save_host(profiles=["fake", "a", "b"])
+    site.installer().install()
+    assert site.installer().check() == []
+
+
+def test_two_coins_may_have_two_pools(site):
+    site.real_profile("a")
+    site.real_profile("b")
+    change(site, "a", pool="one")
+    change(site, "b", pool="two", coin="other")
+    (site.local / "payout/other.json").write_text(json.dumps({"address": address()}))
+    site.save_host(profiles=["fake", "a", "b"])
+    site.installer().install()
+    assert site.installer().check() == []
+
+
 # --- update
 
 
@@ -2987,6 +3053,81 @@ def test_the_fee_server_of_krig_needs_no_other_name(site, monkeypatch):
         f"After={sockets}",
     ]
     assert site.installer().check() == []
+
+
+LUCKY = ["pearl-lucky-krig", "pearl-lucky-onezerominer"]
+KRYPTEX = ["pearl-kryptex-krig", "pearl-kryptex-onezerominer"]
+
+
+def shipped(site, monkeypatch, *names):
+    """The repository's profiles of Pearl, with a made-up address and miners."""
+    programs = {}
+    for name in names:
+        shutil.copy(REPO / f"profiles/{name}.json", site.repo / "profiles")
+        miner = json.loads((REPO / f"profiles/{name}.json").read_text())["miner"]
+        folder = f"/{install.OPT}/miners/{miner['dir']}/"
+        programs[miner["dir"]] = miner["argv"][0].removeprefix(folder)
+
+    def unpack(archive, sha256, into):  # the archives are not in the public repository
+        program = into / programs[into.name]
+        program.parent.mkdir(parents=True)
+        site.program(program)
+
+    monkeypatch.setattr(install, "unpack", unpack)
+    record = {"address": address("prl")}
+    (site.local / "payout/pearl.json").write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize(
+    "names, refused, pools",
+    [
+        ([LUCKY[0], KRYPTEX[0]], KRYPTEX[0], ("kryptex", "luckypool")),
+        ([KRYPTEX[1], *LUCKY], LUCKY[0], ("luckypool", "kryptex")),
+        ([*LUCKY, KRYPTEX[1]], KRYPTEX[1], ("kryptex", "luckypool")),
+    ],
+)
+def test_the_profiles_of_two_pools_are_not_installed_together(
+    site, monkeypatch, names, refused, pools
+):
+    shipped(site, monkeypatch, *names)
+    site.save_host(profiles=names)
+    before = site.tree()
+    refuses(
+        site.installer().install,
+        f"profile {refused}: its pool is {pools[0]}, and another profile mines "
+        f"pearl at {pools[1]}: all profiles of a coin must name one pool",
+    )
+    assert site.tree() == before
+
+
+def test_the_pool_is_changed_by_installing_other_profiles(site, monkeypatch):
+    shipped(site, monkeypatch, *LUCKY, *KRYPTEX)
+    site.save_host(profiles=LUCKY)
+    site.installer().install()
+    decision = site.state / "money/decision.json"
+    decision.write_text("{}")  # made for the other pool
+    site.save_host(profiles=KRYPTEX)
+    site.installer().update()
+    assert site.installer().check() == []
+    assert not decision.exists()
+    assert names(site.at("opt/wangcoin/profiles")) == " ".join(KRYPTEX)
+    endpoints = names(site.at("opt/wangcoin/endpoints"))
+    assert endpoints == "kryptex ozm-fee-hero prl-devfee"
+    assert site.at("opt/wangcoin/etc/hosts").read_text() == (
+        "127.0.0.1 localhost\n"
+        "127.1.0.1 prl-us.kryptex.network\n"
+        "127.1.0.2 hk.pearl.herominers.com\n"
+        "127.1.0.3 prl-devfee.kryptex.network\n"
+    )
+    pool, wallet = "stratum+ssl://prl-us.kryptex.network:8048", address("prl")
+    argv = site.at("opt/wangcoin/profiles/pearl-kryptex-krig/argv").read_text()
+    assert f"--url\n{pool}\n--user\n{wallet}/@WORKER@\n" in argv
+    argv = site.at("opt/wangcoin/profiles/pearl-kryptex-onezerominer/argv").read_text()
+    assert f"--pool\n{pool}\n" in argv
+    assert f"--wallet\n{wallet}\n--worker\n@WORKER@\n" in argv
+    marks = json.loads((site.state / "state/profiles.json").read_text())
+    assert marks.keys() == {*LUCKY, *KRYPTEX}
+    assert len(set(marks.values())) == 4
 
 
 @pytest.mark.parametrize("folder", ["money", "cards"])

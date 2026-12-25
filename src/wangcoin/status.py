@@ -343,7 +343,7 @@ def _money(data: dict) -> list[str]:
 
 def _kept(expires: float | None, now: float) -> str:
     if expires is None:
-        return "it does not say how long it keeps them"
+        return "how long it keeps them is not known"
     if expires <= now:
         return "its time for them is over"
     number, unit = span(expires - now)

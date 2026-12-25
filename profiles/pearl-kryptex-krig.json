@@ -1,0 +1,35 @@
+{
+  "name": "pearl-kryptex-krig",
+  "coin": "pearl",
+  "pool": "kryptex",
+  "runs_after_fork": false,
+  "miner": {
+    "dir": "krig-1.8.2",
+    "url": "https://github.com/kryptex/krig-miner/releases/download/v1.8.2/krig-miner-1.8.2-linux-x64.tar.gz",
+    "archive": "krig-miner-1.8.2-linux-x64.tar.gz",
+    "sha256": "7a104c3dba3a41b9787fc43413f0cedaae78dab4284ab856633821161634c01d",
+    "argv": [
+      "/opt/wangcoin/miners/krig-1.8.2/krig-miner",
+      "--coin", "pearl",
+      "--url", "stratum+ssl://prl-us.kryptex.network:8048",
+      "--user", "@ADDRESS@/@WORKER@",
+      "--no-telemetry",
+      "--no-tui",
+      "--no-rocm",
+      "--no-intel"
+    ]
+  },
+  "endpoints": {
+    "kryptex": "prl-us.kryptex.network:8048",
+    "prl-devfee": "prl-devfee.kryptex.network:8048"
+  },
+  "address_prefix": "prl",
+  "exchange": {
+    "asset": "PEARL",
+    "network": "Pearl",
+    "pair": "PEARLUSD",
+    "status": "Pearl (PEARL)",
+    "second": "PEARL-USD",
+    "sell_fee": 0.008
+  }
+}

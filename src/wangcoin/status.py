@@ -528,7 +528,7 @@ def release(p: Paths, where: str, name: str | None = None) -> int:
     elif found:
         print(
             "What still runs there goes on, and the card is mined on once it has been "
-            "unused for ten minutes."
+            "unused for two minutes."
         )
     return 0 if found else 1
 
@@ -560,7 +560,7 @@ def clear_error(p: Paths, card: str) -> int:
     mark.unlink()
     print(
         f"card {card}: cleared {text}. The card is mined on once it has been unused for "
-        "ten minutes."
+        "two minutes."
     )
     return 0
 

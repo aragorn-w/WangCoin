@@ -52,19 +52,19 @@ def mining_card(since: float = 1000.0) -> Card:
     return card
 
 
-def test_ten_minutes():
+def test_two_minutes():
     c = Card(0, "u")
-    assert [step(c, IDLE, t, True) for t in (100, 400, 699)] == [None] * 3
-    assert step(c, IDLE, 700, True) == "start"
-    assert c.running and c.started_at == 700
+    assert [step(c, IDLE, t, True) for t in (100, 160, 219)] == [None] * 3
+    assert step(c, IDLE, 220, True) == "start"
+    assert c.running and c.started_at == 220
 
 
 def test_use_resets():
     c = Card(0, "u")
     step(c, IDLE, 100, True)
-    assert step(c, seen(used="a job"), 650, True) is None and c.idle_since is None
-    assert [step(c, IDLE, t, True) for t in (660, 700, 1259)] == [None] * 3
-    assert step(c, IDLE, 1260, True) == "start"
+    assert step(c, seen(used="a job"), 210, True) is None and c.idle_since is None
+    assert [step(c, IDLE, t, True) for t in (220, 300, 339)] == [None] * 3
+    assert step(c, IDLE, 340, True) == "start"
 
 
 def test_used_while_mining_stops_at_once():
@@ -118,12 +118,12 @@ def test_a_restart_can_follow_in_the_tick_that_sees_the_end():
     assert c.running and not c.asked_stop
 
 
-def test_unrequested_exit_waits_ten_minutes_again():
+def test_unrequested_exit_waits_two_minutes_again():
     c = mining_card()
     step(c, seen(populated=True, net_active=True), 5000, True)
     assert step(c, seen(exit_code=1), 5003, True) is None
-    assert step(c, IDLE, 5602, True) is None
-    assert step(c, IDLE, 5603, True) == "start"
+    assert step(c, IDLE, 5122, True) is None
+    assert step(c, IDLE, 5123, True) == "start"
     assert c.fails == 0  # it had run for longer than a minute
 
 
@@ -142,7 +142,7 @@ def test_three_fast_failures_block_1800_then_3600_up_to_14400():
         while step(c, IDLE, now, True) is None:
             now += 1
         waits.append(now - ended)
-    assert waits == [600, 600, 1800, 3600, 7200, 14400, 14400, 14400]
+    assert waits == [120, 120, 1800, 3600, 7200, 14400, 14400, 14400]
 
 
 def test_a_miner_that_runs_ends_the_row_of_kept_out_starts():
@@ -185,7 +185,8 @@ def test_refusals_never_block(code):
     for _ in range(5):
         now = fail(c, code)
         assert c.idle_since == now
-        assert step(c, IDLE, now + 600, True) == "start"
+        assert step(c, IDLE, now + 119, True) is None
+        assert step(c, IDLE, now + 120, True) == "start"
     assert c.fails == 0
 
 
@@ -203,14 +204,14 @@ def test_a_broken_installation_counts_however_long_it_took(code):
 
 
 def test_a_start_that_the_host_kept_out_says_nothing_about_the_miner():
-    """However often: ten unused minutes, and none of the longer waits. What fails after
+    """However often: two unused minutes, and none of the longer waits. What fails after
     it is a first failure."""
     c = mining_card()
     for n in range(1, 8):
         now = fail(c, controller.KEPT_OUT, after=300 if n % 2 else 3)
         assert (c.fails, c.kept_out) == (0, n)
-        assert step(c, IDLE, now + 599, True) is None
-        assert step(c, IDLE, now + 600, True) == "start"
+        assert step(c, IDLE, now + 119, True) is None
+        assert step(c, IDLE, now + 120, True) == "start"
     fail(c, 1)
     assert (c.fails, c.kept_out) == (1, 0)
 
@@ -680,10 +681,10 @@ class Machine:
             self.controller.tick()
 
     def until_mining(self):
-        """Starts the controller and lets ten idle minutes pass."""
+        """Starts the controller and lets two idle minutes pass."""
         self.begin()
         self.tick()  # the first sample is in: from here on the cards are unused
-        self.jump(597)
+        self.jump(117)
         self.tick()
         assert all(self.pids.get(n) for n in self.controller.cards), self.calls
         self.calls.clear()
@@ -707,13 +708,13 @@ def m(host, monkeypatch):
 # Controller: permits and starts
 
 
-def test_starts_every_free_card_after_ten_minutes(m):
+def test_starts_every_free_card_after_two_minutes(m):
     m.begin()
     m.tick()
-    m.jump(594)
+    m.jump(114)
     m.tick()
     assert m.calls == []
-    assert m.status(0)["doing"] == "waiting" and m.status(0)["idle_s"] == 597
+    assert m.status(0)["doing"] == "waiting" and m.status(0)["idle_s"] == 117
     m.tick()
     assert m.calls == [f"start {n}: mine fake" for n in range(4)]
     assert m.status(0)["doing"] == "mining" and m.status(0)["profile"] == "fake"
@@ -749,7 +750,7 @@ def test_all_cards_in_one_command(m):
     assert verbs == ["show", "stop"] and len(m.calls) == 4
 
 
-def test_a_job_takes_the_card_ten_more_minutes(m):
+def test_a_job_takes_the_card_two_more_minutes(m):
     m.until_mining()
     m.host.cgroup("/user.slice/job.scope", True)
     file = m.host.hold(1, target="/user.slice/job.scope")
@@ -758,7 +759,7 @@ def test_a_job_takes_the_card_ten_more_minutes(m):
     m.calls.clear()
     m.tick()
     assert not file.exists()  # the registration of an ended job is removed
-    m.tick(199)
+    m.tick(39)
     assert m.calls == []
     m.tick()
     assert m.calls == ["start 1: mine fake"]
@@ -789,7 +790,7 @@ def test_the_lock_is_not_touched_while_a_miner_is_there(m, monkeypatch):
     m.begin()
     assert sorted(looked) == ["0", "1", "2", "3"]
     m.tick()
-    m.jump(597)
+    m.jump(117)
     m.tick()  # starts all of them
     looked.clear()
     m.ends(3, 1)
@@ -800,7 +801,7 @@ def test_the_lock_is_not_touched_while_a_miner_is_there(m, monkeypatch):
 def test_a_lock_taken_while_the_start_is_queued(m):
     m.begin()
     m.tick()
-    m.jump(597)
+    m.jump(117)
     m.start = lambda minor: m.miner(minor).update(Job="7")
     m.tick()
     assert m.permit(0) and m.status(0)["doing"] == "mining"
@@ -845,7 +846,7 @@ def test_a_foreign_miner_is_stopped_until_that_works(m, card):
 def test_a_foreign_permit_on_a_card_about_to_mine(m):
     m.begin()
     m.tick()
-    m.jump(597)
+    m.jump(117)
     (m.p.run / "permit/0").write_text("mine other\n")
     m.tick()
     assert "stop 0: no permit" in m.calls and m.permit(0) is None
@@ -1066,7 +1067,7 @@ def left_up(m):
     m.unmet = {0}
     m.begin()
     m.tick()
-    m.jump(597)
+    m.jump(117)
     m.tick()
     assert m.calls == ["start 0: mine fake"] and m.network(0)["ActiveState"] == "active"
     m.calls.clear()
@@ -1087,9 +1088,9 @@ def test_the_card_is_tried_again_once_that_network_has_ended(m):
     left_up(m)
     m.tick(5)
     m.unmet = set()
-    m.jump(579)
+    m.jump(99)
     m.tick()
-    assert m.calls == ["stop 0: no permit"]  # ten unused minutes, as after any failure
+    assert m.calls == ["stop 0: no permit"]  # two unused minutes, as after any failure
     m.tick()
     assert m.calls[1:] == ["start 0: mine fake"] and m.pids[0]
 
@@ -1254,8 +1255,8 @@ def test_an_alert_that_still_waits_does_not_count_for_a_second_time(m, utc):
 def test_the_status_says_that_a_network_that_stays_up_is_ending(m):
     m.lingering = {0}
     left_up(m)
-    m.jump(597)
-    m.tick()  # its ten unused minutes are over: only that network keeps its miner out
+    m.jump(117)
+    m.tick()  # its two unused minutes are over: only that network keeps its miner out
     assert m.calls == ["stop 0: no permit"] and m.status(0)["doing"] == "waiting"
     assert m.status(0)["why"] == "the network of its last run is ending"
 
@@ -1333,8 +1334,8 @@ def test_no_ask_in_a_tick_that_orders_a_start(m, monkeypatch):
     m.lingering = {0}
     m.until_mining()
     m.ends(0, 1)
-    m.tick(200)  # the ten unused minutes after it are over in the next tick
-    assert m.calls == ["stop 0: no permit"] * 39  # the last one 15 s before that
+    m.tick(40)  # the two unused minutes after it are over in the next tick
+    assert m.calls == ["stop 0: no permit"] * 7  # the last one 15 s before that
     m.calls.clear()
     m.tick()
     assert m.calls == ["start 0: mine fake"]
@@ -1498,15 +1499,15 @@ def claim(m, name="wolf"):
 def test_no_miner_starts_before_wolf_has_registered(m):
     m.begin()
     m.tick()
-    m.jump(591)
+    m.jump(111)
     claim(m)
     m.tick(3)
     assert m.calls == [] and m.status(0)["doing"] == "waiting"
-    assert "Wolf" in m.status(0)["why"] and m.status(0)["idle_s"] == 600
+    assert "Wolf" in m.status(0)["why"] and m.status(0)["idle_s"] == 120
     m.host.hold(0, "sticky", "wolf")
     m.host.hold(1, "sticky", "wolf")
     m.tick()
-    # the other two were idle all the time and need no ten minutes more
+    # the other two were idle all the time and need no two minutes more
     assert m.calls == ["start 2: mine fake", "start 3: mine fake"]
     assert [m.status(n)["doing"] for n in (0, 1)] == ["used", "used"]
 
@@ -1514,7 +1515,7 @@ def test_no_miner_starts_before_wolf_has_registered(m):
 def test_a_start_still_queued_when_wolf_comes(m):
     m.begin()
     m.tick()
-    m.jump(597)
+    m.jump(117)
     m.start = lambda minor: m.miner(minor).update(Job="7")
     m.tick()
     assert m.permit(0)
@@ -1534,7 +1535,7 @@ def test_running_miners_wait_for_wolfs_registration(m):
     assert m.permit(3) is None and m.calls == []
     m.host.hold(0, "sticky", "wolf")  # gpu-yield has stopped that miner
     m.ends(0, "KILL")
-    m.tick(100)
+    m.tick(35)
     assert m.calls == [] and m.pids[1] and m.pids[2]
     assert [m.status(n)["doing"] for n in (0, 1, 2)] == ["used", "mining", "mining"]
 
@@ -1565,7 +1566,7 @@ def test_wolf_does_not_register_for_a_minute(m):
     assert m.controller.cards[0].idle_since is None
     file.unlink()
     m.tick()
-    assert m.controller.cards[0].idle_since == m.now  # ten minutes from here
+    assert m.controller.cards[0].idle_since == m.now  # two minutes from here
 
 
 def test_every_claim_of_wolf_has_its_own_minute(m):
@@ -1688,7 +1689,7 @@ def test_a_start_that_fails(m):
     m.tick()
     assert m.permit(0) is None and m.controller.cards[0].fails == 1
     m.failing = set()
-    m.jump(597)
+    m.jump(117)
     m.tick()
     assert len(m.calls) == 4
 
@@ -1829,7 +1830,7 @@ def due(m):
     m.decide(cards=[0])
     m.begin()
     m.tick()
-    m.jump(597)
+    m.jump(117)
     m.tick()
     assert m.calls == ["start 0: test residue"]
     m.calls.clear()
@@ -1842,7 +1843,7 @@ def test_the_memory_test_passes(due):
     due.ends(0, 10)
     due.tick()
     assert due.residue(0) == f"{uuid('c')} 600.10 clean\n"
-    assert due.calls == ["start 0: mine fake"]  # without ten more minutes
+    assert due.calls == ["start 0: mine fake"]  # without two more minutes
 
 
 def test_the_memory_test_passes_after_wiping(due):
@@ -1884,7 +1885,7 @@ def test_a_new_driver_makes_the_test_due_again(due):
     due.tick()
     due.p.driver.write_text("601.00\n")
     due.tick()
-    due.jump(597)
+    due.jump(117)
     due.tick()
     assert due.calls[1:] == ["start 0: test residue"]
 
@@ -1900,7 +1901,9 @@ def test_an_interrupted_test_is_still_due(due):
     due.tick()
     assert due.residue(0) == f"{uuid('c')} 599.00 clean\n"
     assert due.controller.cards[0].fails == 0
-    due.jump(597)
+    due.jump(114)
+    due.tick()
+    assert due.calls == []
     due.tick()
     assert due.calls == ["start 0: test residue"]
 
@@ -1909,10 +1912,12 @@ def test_a_test_that_cannot_run_alerts_and_waits(due):
     for _ in range(3):
         due.ends(0, 12)
         due.tick()
-        due.jump(597)
+        due.jump(117)
         due.tick()
     assert len(due.calls) == 2 and len(due.sent) == 1
-    due.jump(1200)
+    due.jump(1674)
+    due.tick()  # 1797 s after the third one
+    assert len(due.calls) == 2
     due.tick()
     assert len(due.calls) == 3
 
@@ -2104,7 +2109,7 @@ def test_a_broken_installation_alerts_at_the_third(m, code):
     m.begin()
     m.tick()
     for n in range(3):
-        m.jump(597)
+        m.jump(117)
         m.tick()
         assert len(m.calls) == n + 1 and m.sent == []
         m.ends(0, code)
@@ -2129,7 +2134,7 @@ def test_refusals_change_nothing(m, code):
     m.begin()
     m.tick()
     for n in range(5):
-        m.jump(597)
+        m.jump(117)
         m.tick()
         assert len(m.calls) == n + 1
         m.ends(0, code)
@@ -2142,7 +2147,7 @@ def test_other_failures_block_without_an_alert(m):
     m.begin()
     m.tick()
     for _ in range(3):
-        m.jump(597)
+        m.jump(117)
         m.tick()
         m.ends(0, "SEGV")
         m.tick()
@@ -2175,7 +2180,7 @@ def test_a_permit_that_vanished_before_the_start(m, runs):
 
     m.start = vanishes
     for n in range(5):
-        m.jump(597)
+        m.jump(117)
         m.tick(2)
         assert not runs or m.serial == n + 1
         assert m.miner(0)["ExecMainStatus"] == ("226" if runs else "0")
@@ -2194,7 +2199,7 @@ def test_a_start_that_the_controller_did_not_ask_for(m):
         assert m.miner(0)["ExecMainStatus"] == "226" and m.serial == 4 * (n + 2)
         m.tick()
     m.calls.clear()
-    m.jump(588)
+    m.jump(108)
     m.tick()
     assert m.calls == [f"start {n}: mine fake" for n in range(4)]
     m.tick()
@@ -2207,7 +2212,7 @@ def test_such_a_start_between_two_of_our_own(m):
     m.begin()
     m.tick()
     for _ in range(3):
-        m.jump(597)
+        m.jump(117)
         m.tick()
         m.ends(0, 75)
         m.tick()
@@ -2297,10 +2302,10 @@ def never_ran(m, state, ran_before=False):
 
 def next_try(m):
     """From the tick that saw a start of left_up() end: the controller's ask ends the
-    network, the next start comes ten unused minutes later, and its end is seen."""
+    network, the next start comes two unused minutes later, and its end is seen."""
     m.tick(5)
     assert m.network(0)["ActiveState"] == "inactive"
-    m.jump(582)
+    m.jump(102)
     m.tick(2)
 
 
@@ -2385,7 +2390,7 @@ def test_a_start_that_something_else_may_have_kept_out_counts_as_a_failure(
     m.unmet = {0}
     m.begin()
     m.tick()
-    m.jump(597)
+    m.jump(117)
     m.tick(2)
     state = "not shown" if why == "not shown" else "failed"
     lines = logged(capsys)
@@ -2424,7 +2429,7 @@ def test_without_its_permit_such_a_start_stays_a_refusal(m, capsys):
     m.begin()
     m.tick()
     m.start = lambda minor: (m.p.run / f"permit/{minor}").unlink()
-    m.jump(597)
+    m.jump(117)
     m.tick(2)
     lines = logged(capsys)
     assert "card 0: `mine fake` ended with 77" in lines
@@ -2614,7 +2619,7 @@ def test_each_card_says_once_what_keeps_its_start_from_running(m, capsys):
     m.unmet = {0, 1}
     m.begin()
     m.tick()
-    m.jump(597)
+    m.jump(117)
     m.tick(2)  # the starts, and their end
     next_try(m)
     assert [m.controller.cards[n].kept_out for n in (0, 1)] == [2, 2]
@@ -2679,7 +2684,7 @@ def test_one_alert_for_all_cards_that_a_service_of_the_host_keeps_out(m):
     m.unmet = {0, 1, 2}
     m.begin()
     m.tick()
-    m.jump(597)
+    m.jump(117)
     m.tick(2)
     for _ in range(4):
         next_try(m)
@@ -2690,7 +2695,7 @@ def test_one_alert_for_all_cards_that_a_service_of_the_host_keeps_out(m):
 
 def test_that_alert_comes_once_a_day(m):
     never_ran(m, "failed")
-    for _ in range(150):  # ten minutes each: 25 hours
+    for _ in range(735):  # 123 s each: 25 hours
         m.decide(cards=[0])
         next_try(m)
     m.tick()
@@ -2708,7 +2713,7 @@ def test_mining_goes_on_with_the_next_try_once_such_a_service_is_up_again(m):
     m.unit(NEED)["ActiveState"] = "active"
     m.unmet = set()
     m.tick(5)
-    m.jump(582)
+    m.jump(102)
     m.tick()
     assert m.pids[0]
 
@@ -2718,7 +2723,7 @@ def test_a_kept_out_start_that_is_not_counted_does_not_alert(m):
     never_ran(m, "failed")
     next_try(m)
     m.tick(5)
-    m.jump(582)
+    m.jump(102)
     m.tick()  # the third start
     m.host.cgroup("/user.slice/job.scope", True)
     m.host.hold(0, target="/user.slice/job.scope")
@@ -2731,7 +2736,7 @@ def test_status_says_what_kept_the_last_start_out(m):
     never_ran(m, "activating")
     why = m.status(0)["why"]
     assert why.startswith("unused for ")
-    assert why.endswith(f" of 600 s; its last start never ran: {NEED} is activating")
+    assert why.endswith(f" of 120 s; its last start never ran: {NEED} is activating")
 
 
 def test_one_log_line_names_the_card_the_service_and_its_state(m, capsys):
@@ -2768,14 +2773,14 @@ def test_that_line_comes_again_after_a_run(m, capsys):
     assert line in logged(capsys)
     m.unmet = set()
     m.tick(5)
-    m.jump(582)
+    m.jump(102)
     m.tick()
     assert m.pids[0]
     m.tick()  # sees the miner in its cgroup
     m.ends(0, 0)
     m.tick()
     m.unmet = {0}
-    m.jump(597)
+    m.jump(117)
     m.tick(2)
     assert m.calls[-1] == "start 0: mine fake" and not m.controller.cards[0].running
     lines = logged(capsys)
@@ -2825,10 +2830,10 @@ def test_a_show_that_prints_no_miner_unit_leaves_nothing_learned_for_its_card(m)
 
 
 def warmed_up(m):
-    """Starts the controller and lets ten idle minutes pass, tick by tick, and then the
+    """Starts the controller and lets two idle minutes pass, tick by tick, and then the
     time after which it knows what the first miners draw."""
     m.begin()
-    m.tick(202 + READINGS + 1)
+    m.tick(42 + READINGS + 1)
     m.calls.clear()
 
 
@@ -3075,7 +3080,7 @@ def test_no_start_right_after_a_failed_sample(m):
     hold_file = m.host.hold(1, "sticky", "wolf")
     warmed_up(m)
     hold_file.unlink()
-    m.tick(199)
+    m.tick(39)
     m.sampler = {"status": 1}
     m.tick()
     m.sampler = {}
@@ -3090,7 +3095,7 @@ def test_no_start_right_after_a_failed_reading(m):
     hold_file = m.host.hold(1, "sticky", "wolf")
     warmed_up(m)
     hold_file.unlink()
-    m.tick(199)
+    m.tick(39)
     m.sensor["left"] = {"status": 1}
     m.tick()
     m.sensor.clear()
@@ -3140,7 +3145,7 @@ def test_a_first_sample_that_is_ahead_of_the_load(m):
     assert m.mined() == [0]
 
 
-def test_after_a_stop_for_power_the_ten_minutes_begin_anew(m):
+def test_after_a_stop_for_power_the_two_minutes_begin_anew(m):
     m.supply("left", 1200, 0, 1)
     warmed_up(m)
     m.base["left"] = 650
@@ -3152,7 +3157,7 @@ def test_after_a_stop_for_power_the_ten_minutes_begin_anew(m):
     assert status["doing"] == "waiting" and status["why"].startswith("unused for 3 of")
     assert "power supply left was at 1250 W of 1200 W" in status["why"]
     assert m.status()["used"][uuid(LETTERS[minor])] is None  # it is free for others
-    m.tick(198)
+    m.tick(38)
     assert len(m.mined()) == 1
     m.tick(2)
     assert m.mined() == [0, 1] and "1250" not in m.status(minor)["why"]
@@ -3168,7 +3173,7 @@ def test_a_job_on_the_card_makes_the_stop_before_it_old(m):
     m.tick()
     hold_file.unlink()
     m.tick()
-    assert m.status(0)["why"] == "unused for 0 of 600 s"
+    assert m.status(0)["why"] == "unused for 0 of 120 s"
     assert "power supply left" in m.status(1)["why"]
 
 
@@ -3261,7 +3266,7 @@ def test_a_supply_that_hangs(m, unkillable):
         assert len(m.readers) == count + 1
 
 
-def test_after_a_supply_was_not_read_the_ten_minutes_do_not_begin_anew(m):
+def test_after_a_supply_was_not_read_the_two_minutes_do_not_begin_anew(m):
     m.supply("left", 1200, 0, 1)
     m.supply("right", 1200, 2, 3)
     warmed_up(m)
@@ -3291,10 +3296,10 @@ def test_the_second_time_in_ten_minutes_the_cards_wait(m):
     status = m.status(0)
     assert m.mined() == [] and status["why"].startswith("unused for")
     assert "left cannot be read" in status["why"]
-    m.tick(199 - READINGS - 2)
-    assert m.mined() == [] and m.status(0)["idle_s"] == 597
+    m.tick(39 - READINGS - 2)
+    assert m.mined() == [] and m.status(0)["idle_s"] == 117
     m.tick()
-    assert m.mined() == [0, 1]  # ten minutes after that stop
+    assert m.mined() == [0, 1]  # two minutes after that stop
 
 
 def test_ten_minutes_after_the_first_time_it_is_the_first_time_again(m):
@@ -3317,7 +3322,7 @@ def test_each_card_has_its_own_first_time(m):
     hold_file = m.host.hold(1, "sticky", "wolf")
     warmed_up(m)
     hold_file.unlink()
-    m.tick(190)  # card 1 has been unused for almost ten minutes
+    m.tick(30)  # card 1 has been unused for almost two minutes
     assert m.mined() == [0]
     unread(m, 2)  # the first time for card 0
     m.tick(1 + READINGS)
@@ -3349,7 +3354,7 @@ def test_a_miner_that_had_to_stop_anyway_is_not_spared(m, what):
     assert cards[1].idle_since == m.now and m.controller.spared == {0}
 
 
-def test_a_card_that_is_hot_too_has_to_wait_its_ten_minutes(m):
+def test_a_card_that_is_hot_too_has_to_wait_its_two_minutes(m):
     m.supply("left", 1200, 0, 1)
     warmed_up(m)
     heat(m, 1, temp=90)
@@ -3367,7 +3372,7 @@ def test_a_card_that_is_hot_too_has_to_wait_its_ten_minutes(m):
     assert m.mined() == [0] and why.startswith("unused for") and "88 C" in why
 
 
-def test_a_card_that_somebody_uses_after_the_stop_has_to_wait_its_ten_minutes(m):
+def test_a_card_that_somebody_uses_after_the_stop_has_to_wait_its_two_minutes(m):
     m.supply("left", 1200, 0, 1)
     warmed_up(m)
     m.sensor["left"] = {"status": 1}
@@ -3418,11 +3423,11 @@ def test_another_reason_that_comes_while_the_miner_is_ending(m, what):
     unread(m, 1)
     m.tick()
     cards = m.controller.cards
-    assert m.controller.spared == {0, 1} and cards[1].idle_since < m.now - 600
+    assert m.controller.spared == {0, 1} and cards[1].idle_since < m.now - 120
     m.decide(restart={"1": 1}) if what == "restart" else m.decide(cards=[0])
     m.tick()  # card 1 has another reason for its stop now
     assert m.controller.spared == {0}
-    assert cards[1].idle_since == m.now and cards[0].idle_since < m.now - 600
+    assert cards[1].idle_since == m.now and cards[0].idle_since < m.now - 120
     m.stuck = set()
     m.decide()  # both cards may be mined on again
     m.tick(1 + READINGS + 2)
@@ -3521,7 +3526,7 @@ def test_wolf_does_not_end_a_run_that_our_stop_has_already_emptied(m):
 def test_a_start_that_is_only_queued_is_taken_back_and_not_spared(m):
     m.supply("left", 1200, 0, 1)
     m.begin()
-    m.tick(198)
+    m.tick(38)
     m.start = lambda minor: m.miner(minor).update(Job="7")
     ticks_until(m, lambda: m.permit(0))
     m.calls.clear()
@@ -3554,7 +3559,7 @@ def test_a_run_that_is_ending_anyway_is_not_spared(m, state):
         m.run = ends_after_show
     m.tick()  # the supply cannot be read
     cards = m.controller.cards
-    assert cards[0].spared_at == m.now and cards[0].idle_since < m.now - 600
+    assert cards[0].spared_at == m.now and cards[0].idle_since < m.now - 120
     assert cards[1].spared_at == float("-inf") and cards[1].idle_since == m.now
     assert m.controller.spared == {0}
 
@@ -3603,7 +3608,7 @@ def test_a_refused_retry_resets_only_the_spared_stops(m):
     m.decide(cards=[0])  # card 1 is not to be mined on any more: no halt, no new wait
     m.tick()
     cards, idle = m.controller.cards, m.controller.cards[1].idle_since
-    assert m.calls == ["stop 1: no permit"] and idle < m.now - 600
+    assert m.calls == ["stop 1: no permit"] and idle < m.now - 120
     unread(m, 1)
     assert m.controller.spared == {0}
     m.failing = {"stop"}
@@ -3714,7 +3719,7 @@ def test_an_overload_in_the_same_tick_leaves_none_of_its_cards_spared(m):
     assert [call[:6] for call in m.calls] == ["stop 0", "stop 1", "stop 2", "stop 3"]
     cards = m.controller.cards
     assert [cards[n].spared_at == m.now for n in range(4)] == [True, True, False, False]
-    assert cards[2].idle_since == m.now and cards[0].idle_since < m.now - 600
+    assert cards[2].idle_since == m.now and cards[0].idle_since < m.now - 120
 
 
 def test_two_supplies_that_fail_together_are_one_time(m):
@@ -3738,14 +3743,14 @@ def test_another_supply_that_fails_while_the_stop_is_under_way(m, later):
     m.sensor["left"] = {"status": 1}
     m.tick(later)
     m.sensor["right"] = {"status": 1}
-    m.tick(3 - later)  # left cannot be read: nobody has to wait ten minutes for that
+    m.tick(3 - later)  # left cannot be read: nobody has to wait two minutes for that
     assert [call[:6] for call in m.calls] == ["stop 0", "stop 1", "stop 2", "stop 3"]
     assert m.mined() == [0] and m.controller.renew == set()
     m.tick(later)  # nor can right, now
     # The miners that this tick has found gone are not stopped by it any more.
     assert m.controller.renew == {0}
     since = m.controller.cards[0].idle_since
-    m.tick(5)  # the same goes on: the ten minutes count from when it came on top
+    m.tick(5)  # the same goes on: the two minutes count from when it came on top
     assert m.mined() == [0] and m.controller.cards[0].idle_since == since
     m.stuck = set()
     m.sensor.clear()
@@ -3918,14 +3923,14 @@ def test_a_hot_card_has_to_cool_down_also_after_a_restart(m):
     assert m.mined() == [0, 1, 2, 3]
 
 
-def test_a_card_that_is_hot_again_when_the_ten_minutes_are_over(m):
+def test_a_card_that_is_hot_again_when_the_two_minutes_are_over(m):
     m.until_mining()
     heat(m, 1, temp=90)
     ticks_until(m, lambda: m.calls)
     heat(m, 1, temp=60)
-    m.tick(100)
+    m.tick(20)
     heat(m, 1, temp=75)
-    m.tick(150)
+    m.tick(30)
     assert len(m.calls) == 1 and "75 C" in m.status(1)["why"]
 
 
@@ -3948,18 +3953,18 @@ def test_a_card_whose_miner_has_ended_when_it_turns_out_hot(m):
     m.ends(1, "KILL")
     m.decide("other")
     heat(m, 1, temp=60)
-    m.tick(100)
+    m.tick(20)
     assert 1 not in m.mined() and "88 C" in m.status(1)["why"]
-    m.tick(101)
+    m.tick(21)
     assert m.permit(1) == "mine other\n"
 
 
-def test_a_card_that_cools_down_at_once_waits_ten_minutes(m):
+def test_a_card_that_cools_down_at_once_waits_two_minutes(m):
     m.until_mining()
     heat(m, 1, temp=90)
     ticks_until(m, lambda: m.calls)
     heat(m, 1, temp=40)
-    m.tick(200)  # and one tick more: they begin when it has ended
+    m.tick(40)  # and one tick more: they begin when it has ended
     assert len(m.calls) == 1
     m.tick()
     assert m.calls[1:] == ["start 1: mine fake"]
@@ -3990,7 +3995,7 @@ def test_two_minutes_of_throttling_for_heat(m, bit):
     heat(m, 2, throttle=0)
     m.tick()
     assert "two minutes" in m.status(2)["why"] and len(m.sent) == 1
-    m.tick(199)
+    m.tick(39)
     assert len(m.calls) == 1
     m.tick()
     assert m.calls[1:] == ["start 2: mine fake"]
@@ -4520,7 +4525,7 @@ def test_a_gpu_error_lasts_until_it_is_cleared(m):
     (
         m.state / "gpu-error" / uuid(LETTERS[3])
     ).unlink()  # wangcoin-status --clear-error 3
-    m.tick(200)
+    m.tick(40)
     assert len(m.calls) == 3
     m.tick()
     assert m.calls[3:] == ["start 3: mine fake"]
@@ -4628,10 +4633,26 @@ def test_a_journal_that_fails_for_a_while(m):
     m.journal = lambda argv: SimpleNamespace(returncode=1, stdout="", stderr="bad")
     m.tick(3, seconds=60)
     del m.journal
-    assert m.status(3)["doing"] == "waiting"
+    assert m.status(3)["doing"] != "out"
     m.jump(60)
     m.tick(2)
     assert m.status(3)["doing"] == "out"
+
+
+def test_one_failed_read_lets_no_miner_start_on_a_faulty_card(m):
+    """The read after it comes before the two unused minutes are over."""
+    hold_file = m.host.hold(3, "sticky", "wolf")
+    m.begin()
+    m.tick(19)
+    hold_file.unlink()
+    m.tick()  # reads the kernel log, and card 3 is unused from here on
+    m.xid(XID)
+    m.journal = lambda argv: SimpleNamespace(returncode=1, stdout="", stderr="bad")
+    m.tick(20)  # the next read is due, and fails
+    del m.journal
+    m.tick(30)
+    assert m.status(3)["doing"] == "out" and m.mined() == [0, 1, 2]
+    assert "start 3: mine fake" not in m.calls
 
 
 @pytest.mark.parametrize("restart", [False, True])
@@ -4746,7 +4767,7 @@ def test_who_uses_a_card(m):
     assert used() == ["not sampled yet"] * 4
     m.tick()
     assert used() == [None] * 4  # waiting, or off
-    m.jump(597)
+    m.jump(117)
     m.tick(2)
     assert m.status(0)["doing"] == "mining" and used() == [None] * 4
     m.xid(f"NVRM: Xid (PCI:{SLOTS[1]}): 79, pid=1, GPU has fallen off the bus.")
@@ -4817,7 +4838,7 @@ def test_mining_for_a_test_is_no_mining_time(m, monkeypatch):
 
 
 def test_an_hour(m):
-    """Card 0: 15 min used at 50%, 15 min reserved at 0%, 10 idle, 20 min mining."""
+    """Card 0: 15 min used at 50%, 15 min reserved at 0%, 2 idle, 28 min mining."""
     file = m.host.hold(0, "sticky", "somebody")
     m.gpus[CARD_0] = gpu(util=50, temp=50)
     m.time = HOUR_START - 600
@@ -4843,10 +4864,10 @@ def test_an_hour(m):
         "minor": 0,
         "uuid": CARD_0,
         "mixed": False,
-        "mining_s": 1200,
+        "mining_s": 1680,
         "used_s": 900,
         "held_idle_s": 900,
-        "idle_s": 600,
+        "idle_s": 120,
         "temp_max": 71,
         "throttle_s": 60,
         "starved": False,
@@ -4926,13 +4947,13 @@ def test_an_hour_that_does_not_fit_on_the_disk(m):
 def test_a_number_that_is_another_card_after_a_restart(m):
     """The time of the card before is not counted for the new one."""
     m.begin()
-    m.tick(100)
+    m.tick(38)
     m.controller.hour["cards"]["0"]["uuid"] = "GPU-of-somebody"
     m.tick(2)
     line = m.status()["hour"]["cards"]["0"]
     assert line["uuid"] == CARD_0 and line["idle_s"] <= 6 and line["mixed"]
     line = m.status()["hour"]["cards"]["1"]
-    assert line["idle_s"] > 200 and not line["mixed"]
+    assert line["idle_s"] > 100 and not line["mixed"]
     m.jump(3600)
     m.tick(2)
     assert [line["mixed"] for line in m.hours()[:4]] == [True, False, False, False]
@@ -4941,12 +4962,12 @@ def test_a_number_that_is_another_card_after_a_restart(m):
 def test_a_restart_after_the_hour(m):
     m.time = HOUR_START
     m.begin()
-    m.tick(100)
+    m.tick(30)
     m.jump(3600)
     m.begin()
     m.tick()
     assert len(m.hours()) == 4
-    assert sum(m.hours()[0][key] for key in ("used_s", "idle_s")) == 300
+    assert sum(m.hours()[0][key] for key in ("used_s", "idle_s")) == 90
     assert m.hours()[0]["hour"] == HOUR_START
 
 
@@ -4972,7 +4993,7 @@ def test_live_a_short_idle_time(m, monkeypatch):
 def test_live_no_shorter_than_twenty(m, monkeypatch, capsys, idle):
     live(m, monkeypatch, idle)
     m.begin()
-    m.tick(10, seconds=30)
+    m.tick(10, seconds=10)
     assert m.calls == []
     assert "WANGCOIN_TEST_IDLE_S" in capsys.readouterr().err
 
@@ -4981,7 +5002,7 @@ def test_live_mode_only_with_its_file(m, monkeypatch, capsys):
     monkeypatch.setenv("WANGCOIN_TEST_IDLE_S", "20")
     m.decide(tests={"0": {"id": 1, "args": "cat /home"}, "1": "damaged"})
     m.begin()
-    m.tick(10, seconds=30)
+    m.tick(10, seconds=10)
     assert "unused" in m.status(0)["why"]
     assert m.calls == [] and "test" not in m.status(0)
     assert capsys.readouterr().err.count("WANGCOIN_TEST_IDLE_S") == 1
@@ -4993,7 +5014,7 @@ def test_live_a_test_runs_once(m, monkeypatch):
     m.decide(None, tests={"0": test})
     m.begin()
     m.tick()
-    assert m.calls == ["start 0: test cat /home"]  # without the ten minutes
+    assert m.calls == ["start 0: test cat /home"]  # without the two minutes
     assert "test" not in m.status(0)
     m.ends(0, 1)
     m.tick()

@@ -56,7 +56,7 @@ LITTLE = (
     0.85  # less of it over a day of mining is worth a look; chance makes 3% of a day
 )
 WINDOW_S = 6 * HOUR  # of mining
-TRIAL_S = 3000  # of mining: an hour, less the minutes until its first run
+TRIAL_S = 3000  # of mining: the least that a trial is judged by
 MARK_S = 420  # a run every 5 minutes comes so soon after a whole hour
 WAITS_H = (1, 2, 4, 8, 12)  # before a trial, by the number of failed ones
 STARVED_H = 6  # so many starved hours in a row do not count

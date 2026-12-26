@@ -3453,7 +3453,7 @@ def booted(system, monkeypatch):
     run = live.Live()
     run.boot = {"id": "another", "until": system.clock.time() + 9000}
     run.starts = {"wangcoin.service": 20, "wangcoin-market.timer": 5}
-    run.starts |= dict.fromkeys(range(4), 650)
+    run.starts |= dict.fromkeys(range(4), 170)
     run.refused = ""
     run.doing = dict.fromkeys(ORDER, "mining")
     run.miners = dict.fromkeys(ORDER, {5})
@@ -3481,7 +3481,7 @@ def booted(system, monkeypatch):
 
 def test_a_good_boot(booted):
     booted.doing[2], booted.starts[2] = "used", None
-    assert live.boot_check(booted) == "mined on after 630 s; in use: [2]"
+    assert live.boot_check(booted) == "mined on after 150 s; in use: [2]"
 
 
 @pytest.mark.parametrize(
@@ -3490,7 +3490,7 @@ def test_a_good_boot(booted):
         (lambda run: run.starts.update({"wangcoin.service": 400}), "with the boot"),
         (lambda run: run.starts.pop("wangcoin.service"), "with the boot"),
         (lambda run: run.starts.pop("wangcoin-market.timer"), "with the boot"),
-        (lambda run: run.starts.update({1: 600}), "card 1: a miner 580 s after"),
+        (lambda run: run.starts.update({1: 130}), "card 1: a miner 110 s after"),
         (lambda run: run.starts.pop(1), "card 1: no start"),
         (lambda run: run.miners.update({1: set()}), "card 1: a miner that uses it"),
         (lambda run: run.doing.update({3: "waiting"}), "card 3 is free and not mined"),
@@ -3507,8 +3507,8 @@ def test_a_boot_that_went_wrong(booted, change, why):
 @pytest.mark.parametrize(
     "why, seconds, fails",
     [
-        ("unused for 20 of 600 s", 300, None),
-        ("unused for 20 of 600 s", 9999, "after ten unused minutes"),
+        ("unused for 20 of 120 s", 100, None),
+        ("unused for 20 of 120 s", 9999, "after two unused minutes"),
         ("the network of its last run is ending", 9999, "free and not mined on"),
     ],
 )
@@ -3602,7 +3602,7 @@ def test_boot_prepare_and_check(system, monkeypatch, capsys):
     decision = json.loads((p / "money/decision.json").read_text())
     assert decision["profile"] == "fake" and decision["cards"] is None
     assert decision["until"] - system.clock.time() == pytest.approx(4 * 3600, abs=90)
-    assert not any(live.UNITS.rglob("*.conf"))  # the usual ten minutes
+    assert not any(live.UNITS.rglob("*.conf"))  # the usual two minutes
     assert live.main(["run", "evict-1"]) == 2  # it would undo the preparation
     assert (p / "live-test").exists()
     assert live.main(["boot", "check"]) == 0  # without a reboot

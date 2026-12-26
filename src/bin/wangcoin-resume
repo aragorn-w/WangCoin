@@ -24,4 +24,4 @@ if [ -z "$units" ]; then
     exit 1
 fi
 systemctl --user stop $units || exit 1
-echo "the pause $1 has ended: a card is mined on once it has been unused for ten minutes"
+echo "the pause $1 has ended: a card is mined on once it has been unused for two minutes"

@@ -21,4 +21,4 @@ if ! sudo test -e "$rule"; then
 fi
 sudo touch /var/lib/wangcoin/enabled
 sudo systemctl enable --now wangcoin.service wangcoin-market.timer
-echo "mining is switched on: a card is mined on once it has been unused for ten minutes"
+echo "mining is switched on: a card is mined on once it has been unused for two minutes"

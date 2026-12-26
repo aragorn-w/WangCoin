@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Decides every 3 seconds which cards may mine, and starts and stops their miners.
 
-A miner runs only on a card that nothing else has used for ten minutes, and only with
+A miner runs only on a card that nothing else has used for two minutes, and only with
 the permit written here just before its start. systemd binds every miner to this
 service: when it ends or hangs, the miners end. So a tick that fails is not caught.
 """
@@ -40,7 +40,7 @@ from wangcoin.cards import (
 )
 
 TICK_S = 3
-IDLE_S = 600
+IDLE_S = 120
 HOUR, DAY = 3600, 86400
 COMMAND_S = 3  # for each command, and none is started
 BUDGET_S = 10  # once a tick has taken this long
@@ -551,7 +551,7 @@ class Controller:
         halts, renew = halts | hot, self.renew | hot.keys()
         spare = self.spare - renew
         stops, starts, found, alone = set(self.foreign), {}, {}, set()
-        sparing = set()  # stops that leave the ten minutes alone, if systemd takes them
+        sparing = set()  # stops that leave the two minutes alone, if systemd takes them
         for minor, card in self.cards.items():
             code, unit = ended[minor], units.get(miner_unit(minor))
             if code is not None:
@@ -595,7 +595,7 @@ class Controller:
             seen = Seen(out or used, inside[minor], net_active, code)
             if halt:
                 card.halted = halt
-            # The ten unused minutes begin again, unless the supply is the only reason
+            # The two unused minutes begin again, unless the supply is the only reason
             # that such a run ends: also for a spared stop that is still under way when
             # another reason comes.
             another = (minor in spare and not alive) or (
@@ -891,14 +891,14 @@ class Controller:
 
     def _guard_power(self, now: float, ended: dict) -> dict[int, str]:
         """The cards whose miner has to stop, and why. `self.renew` proposes those whose
-        ten unused minutes begin again, also one whose stop is already under way. That
+        two unused minutes begin again, also one whose stop is already under way. That
         is every one of them, but for a miner that stops only because a supply cannot be
         read, and that for the first time in CALM_S: `self.spare` proposes those. The
         tick knows the rest: whether the miner was plainly running, what else stops it,
         whether somebody uses its card, and whether systemd takes the stop."""
         halts, renew, spare = {}, set(), set()
         everywhere = [card for card in self.cards.values() if card.running]
-        # A spared stop that is still under way gets the ten minutes if more comes on
+        # A spared stop that is still under way gets the two minutes if more comes on
         # top (a supply that begins not to be read, be it the same one after a good
         # reading), and so does one whose run has not ended as our stop ends it: killed.
         renew |= {n for n in self.spared if ended[n] not in (None, EVICTED)}
@@ -1008,7 +1008,7 @@ class Controller:
                 continue
             self.cooling.add(card.uuid)
             text = f"card {minor} is too hot to mine on: {halts[minor]}. It is tried "
-            text += f"again after ten minutes, if it is below {COOLED} C then"
+            text += f"again after two minutes, if it is below {COOLED} C then"
             self.alert(f"heat-{card.uuid}", text)
         return halts
 
@@ -1187,7 +1187,8 @@ class Controller:
     def _read_kernel_log(self, now: float) -> None:
         if now - self.log_read_at < 60:
             return
-        self.log_read_at = now
+        # Once more in 15 s if this one fails: a card may be mined on after two minutes.
+        self.log_read_at = now - 45
         cursor, since = self.journal["cursor"], self.journal["time"]
         place = ("-n", "0")
         if cursor:
@@ -1210,6 +1211,7 @@ class Controller:
         if cursors:
             cursor = cursors[-1].removeprefix("-- cursor: ")
         self.journal |= {"cursor": cursor, "time": begin}
+        self.log_read_at = now
         self._mark_errors(XID.findall(done.stdout))
 
     def _mark_errors(self, found: list) -> None:

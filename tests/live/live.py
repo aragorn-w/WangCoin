@@ -65,7 +65,7 @@ REPO = ME.parents[2]
 sys.path.insert(0, str(REPO / "src"))
 
 from wangcoin import cards  # noqa: E402
-from wangcoin.controller import read_decision  # noqa: E402
+from wangcoin.controller import IDLE_S, read_decision  # noqa: E402
 
 LOCAL = REPO / "local"
 WORK = LOCAL / "live-work"
@@ -2239,12 +2239,15 @@ def survivors(live: Live) -> str:
 
 
 @case(
-    "late", "a job that opens its GPU after eleven minutes still has it", 40, idle=600
+    "late",
+    "a job that opens its GPU after three minutes still has it",
+    40,
+    idle=IDLE_S,
 )
 def late(live: Live) -> str:
     *others, card = live.cards  # the first one is where others look for a free card
     live.decide(profile=live.profile, cards=None)
-    program, pid = worker_script(live, 660, 20, 30)
+    program, pid = worker_script(live, IDLE_S + 60, 20, 30)
     job = live.job(program, card=card)
     worker = worker_of(job, pid)
     for one in lineage(worker, job.process.pid):
@@ -2672,7 +2675,7 @@ def boot_prepare(live: Live) -> int:
     guard()
     try:
         live.begin()
-        live.arm(idle=600)
+        live.arm(idle=IDLE_S)
         live.decide(profile="fake")
         root(OPT / "bin/wangcoin-start")
         live.save(boot={"id": live.p.boot_id, "until": time.time() + AHEAD})
@@ -2725,16 +2728,18 @@ def boot_check(live: Live) -> str:
     used, first = [], {}
     for n in live.cards:
 
-        def waits(n=n):  # it was used until less than ten minutes ago
+        def waits(n=n):  # its unused time is still being counted
             return live.card(n).get("why", "").startswith("unused for ")
 
         wait_until(
-            lambda: not waits(), 660, f"card {n}: a miner after ten unused minutes"
+            lambda: not waits(),
+            IDLE_S + 60,
+            f"card {n}: a miner after two unused minutes",
         )
         card = live.card(n)
         if found := starts(cards.miner_unit(n)):
             first[n] = found[0] - begun[0]
-            if first[n] < 600:
+            if first[n] < IDLE_S:
                 raise Failed(f"card {n}: a miner {first[n]:.0f} s after the controller")
         if card.get("doing") == "used":
             wait_until(lambda n=n: not live.pids(n), 10, f"card {n}: its miner leaves")
@@ -3025,7 +3030,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.verb == "list":
         for name, one in CASES.items():
-            more = "" if one.idle == IDLE else " (10 min)"
+            more = "" if one.idle == IDLE else f" ({IDLE_S // 60} min)"
             print(f"{name:16} {one.about}{more}")
         return 0
 

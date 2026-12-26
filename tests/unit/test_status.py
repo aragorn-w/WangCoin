@@ -31,7 +31,7 @@ def utc(monkeypatch):
 # render
 
 
-def card(doing="waiting", why="unused for 120 of 600 s", **more) -> dict:
+def card(doing="waiting", why="unused for 60 of 120 s", **more) -> dict:
     blank = {"profile": None, "notes": [], "error": False}
     return blank | {"doing": doing, "why": why, "mined_s": 0, "hs": None} | more
 
@@ -104,7 +104,7 @@ def test_everything():
     assert status.render(data) == (
         """\
 card 0  mining pearl-lucky-krig: the best of 3 that may mine
-card 1  waiting: unused for 120 of 600 s
+card 1  waiting: unused for 60 of 120 s
 card 2  used: job in gpu-yield-81-ab12.scope
 card 3  out: GPU error: Xid 79 (to clear it: wangcoin-status --clear-error 3)
 
@@ -696,7 +696,7 @@ def test_release(files, capsys):
         "card 2: releases a registration that cannot be read (odd)",
         "card 2: releases held by wolf",
         "What still runs there goes on, and the card is mined on once it has been "
-        "unused for ten minutes.",
+        "unused for two minutes.",
     ]
 
 
@@ -751,7 +751,7 @@ def test_a_held_lock_cannot_be_released(files, capsys, named):
     assert out[-1] == (
         f"{LOCKED}. That cannot be released: the card stays used until that process ends."
     )
-    assert "ten minutes" not in "".join(out)
+    assert "two minutes" not in "".join(out)
     main(files, "--release", "2")
     assert LOCKED not in capsys.readouterr().out
 
@@ -842,7 +842,7 @@ def test_clear_error(files, capsys):
     assert main(files, "--clear-error", "3") == 0
     assert os.listdir(files.state / "gpu-error") == [CARD[2]]
     assert capsys.readouterr().out == (
-        "card 3: cleared Xid 79. The card is mined on once it has been unused for ten "
+        "card 3: cleared Xid 79. The card is mined on once it has been unused for two "
         "minutes.\n"
     )
     assert main(files, "--clear-error", "3") == 1
@@ -998,7 +998,7 @@ def both(ask, request):
 
 
 def test_free_beside_miners(ask):
-    """Mined on, waiting for its ten minutes, or out after a GPU error: only miners care."""
+    """Mined on, waiting for its two minutes, or out after a GPU error: only miners care."""
     ask.miner(0)
     (ask.files.state / f"gpu-error/{CARD[3]}").write_text("Xid 79\n")
     ask.controller(n2="process 71 uses it")
@@ -1328,7 +1328,7 @@ def test_free_leaves_no_trace(both):
 
 def test_free_takes_no_lock(both, monkeypatch):
     """Not even for a moment: a miner about to start would be refused, and a card would
-    wait ten more minutes."""
+    wait two more minutes."""
 
     def flock(*_):
         raise AssertionError("it takes a lock")
